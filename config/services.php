@@ -46,12 +46,13 @@ return [
     | ID default adalah nama Actor publik dan bisa diganti melalui .env.
     |
     | ID dan input default dipilih dari skema API Actor saat ini. Semuanya bisa diganti melalui
-    | .env; adapter masih hanya aktif bila EWS_SUMBER_DRIVER=apify dan APIFY_TOKEN tersedia.
+    | .env; adapter masih hanya aktif bila EWS_SUMBER_DRIVER=apify dan minimal satu API key tersedia.
     |
     */
 
     'apify' => [
-        'token' => env('APIFY_TOKEN'),
+        // Semua API key Apify dari APIFY_TOKEN, dipisah koma, tanpa batas jumlah. Dipakai menurut urutannya.
+        'tokens' => array_values(array_unique(preg_split('/[\s,;]+/', (string) env('APIFY_TOKEN'), -1, PREG_SPLIT_NO_EMPTY))),
         'base_url' => 'https://api.apify.com/v2',
         // Batch satu run untuk banyak kata kunci bisa lebih dari 2 menit; 120 detik membuat TikTok gagal.
         'timeout' => 300,

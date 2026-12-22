@@ -44,5 +44,6 @@ infra/backups/
 
 # Konfigurasi lokal/rahasia, termasuk varian environment.
 .env.*
+!.env.example
 
 /database/*.sqlite*
