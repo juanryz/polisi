@@ -222,7 +222,7 @@ class ApifyBudget
     {
         $harianUsd = self::batasHarianUsd();
         try {
-            return self::jatahJam($harianUsd, app(self::class)->pemakaianAkun()['terpakai_usd']);
+            return self::jatahJam($harianUsd, app(self::class)->pemakaianAktif()['hitung_usd']);
         } catch (Throwable) {
             return $harianUsd / 24;
         }
@@ -256,9 +256,13 @@ class ApifyBudget
      * maxItems dibatasi apify_maks_item per kata kunci dalam run ($jumlahKata), agar run yang memuat banyak kata
      * kunci tidak dipotong menjadi satu batas untuk semua kata.
      *
-     * @return array{maxItems: int, maxTotalChargeUsd: float, buku: int}
+     * Key dicoba menurut TokenApify::urutan(); akun yang ditolak atau habis batas bulanannya dilewati ke key berikutnya.
+     * Run wajib dikirim dengan 'token' yang dikembalikan, karena batas biayanya dihitung dari akun key itu.
+     *
+     * @param  list<string>  $kecuali  key yang sudah ditolak untuk run ini
+     * @return array{maxItems: int, maxTotalChargeUsd: float, buku: int, token: string}
      */
-    public function authorizeRun(string $platform, string $actorId, int $requestedItems, int $jumlahKata = 1): array
+    public function authorizeRun(string $platform, string $actorId, int $requestedItems, int $jumlahKata = 1, array $kecuali = []): array
     {
         // Limits are editable in Admin > Parameter; .env values are only the fallback.
         $parameter = app(\App\Services\Konfigurasi\ParameterService::class);
@@ -273,19 +277,24 @@ class ApifyBudget
         }
 
         // Cek akun (HTTP) di luar kunci; hitung dan catat izin di dalamnya, supaya dua proses tidak sama-sama mengambil sisa yang sama.
-        $pemakaian = $this->pemakaianAkun();
+        $tokens = TokenApify::urutan($kecuali);
+        if ($tokens === []) {
+            throw new RuntimeException('APIFY_TOKEN belum diatur.');
+        }
+        $bacaan = [];
         $tenggat = now()->addSeconds((int) config('services.apify.timeout', 120) + 5);
         while (true) {
             try {
-                return Cache::store('database')->lock('apify:buku', 15)->block(10,
-                    fn () => $this->izin($platform, $requestedItems, $jumlahKata, $pemakaian, $harianUsd, $runCapUsd, $maxItems));
+                return $this->izinKeyPertama($tokens, $bacaan, fn (array $pemakaian) => Cache::store('database')->lock('apify:buku', 15)->block(10,
+                    fn () => $this->izin($platform, $requestedItems, $jumlahKata, $pemakaian, $harianUsd, $runCapUsd, $maxItems)));
             } catch (LockTimeoutException) {
                 throw new RuntimeException('Buku kredit sedang dipakai proses lain. Pengambilan tidak dijalankan.');
             } catch (RuntimeException $tolak) {
                 // Ditolak selagi run proses lain (pantau viral, live, komentar) masih berjalan: cadangannya lepas begitu
                 // run itu selesai, jadi tunggu dulu daripada mengakhiri putaran jam ini. Bila proses ini sendiri masih
                 // memegang izin yang belum dikirim, langsung tolak supaya pemanggil mengirim gelombangnya dulu.
-                if (self::terbukaUsd(self::$manual, true) >= 0.01 || self::terbukaUsd(self::$manual, false) < 0.01 || now()->greaterThanOrEqualTo($tenggat)) {
+                // Tidak satu pun akun terbaca: menunggu run lain tidak akan menolong.
+                if (array_filter($bacaan, 'is_array') === [] || self::terbukaUsd(self::$manual, true) >= 0.01 || self::terbukaUsd(self::$manual, false) < 0.01 || now()->greaterThanOrEqualTo($tenggat)) {
                     throw $tolak;
                 }
                 Sleep::for(3)->seconds();
@@ -293,17 +302,54 @@ class ApifyBudget
         }
     }
 
-    /** @param  array{batas_usd: float, terpakai_usd: float}  $pemakaian */
+    /**
+     * Izin dari key pertama yang akunnya masih bisa dipakai. $bacaan menyimpan hasil cek tiap akun, supaya percobaan ulang tidak
+     * memanggil layanan lagi. Penolakan jatah SAS (harian, jam, platform) berlaku untuk semua key, jadi langsung diteruskan.
+     *
+     * @param  list<string>  $tokens
+     * @param  array<string, array|AkunApifyTidakSiap>  $bacaan
+     */
+    private function izinKeyPertama(array $tokens, array &$bacaan, callable $izin): array
+    {
+        $tolak = null;
+        foreach ($tokens as $token) {
+            try {
+                $bacaan[$token] ??= $this->pemakaianAkun($token);
+            } catch (AkunApifyTidakSiap $galat) {
+                $bacaan[$token] = $galat;
+            }
+            if ($bacaan[$token] instanceof AkunApifyTidakSiap) {
+                $tolak ??= $bacaan[$token];
+
+                continue;
+            }
+            try {
+                return $izin($bacaan[$token]) + ['token' => $token];
+            } catch (AkunApifyTidakSiap $galat) {
+                $tolak = $galat;
+                // Benar-benar habis, bukan hanya tertahan cadangan run yang sedang berjalan.
+                if ($bacaan[$token]['batas_usd'] - $bacaan[$token]['terpakai_usd'] < 0.01) {
+                    TokenApify::istirahatkan($token, TokenApify::ISTIRAHAT_KREDIT_HABIS);
+                }
+            }
+        }
+
+        throw $tolak;
+    }
+
+    /** @param  array{batas_usd: float, terpakai_usd: float, hitung_usd: float}  $pemakaian */
     private function izin(string $platform, int $requestedItems, int $jumlahKata, array $pemakaian, float $harianUsd, float $runCapUsd, int $maxItems): array
     {
-        $monthlyUsageUsd = $pemakaian['terpakai_usd'];
+        // Jatah harian dan jam memakai angka gabungan semua akun; batas bulanan memakai angka akun key ini sendiri.
+        $monthlyUsageUsd = $pemakaian['hitung_usd'];
         $terbukaUsd = self::terbukaUsd(self::$manual);
         $terbukaLainUsd = self::terbukaUsd(! self::$manual);
 
         // Batas bulanan yang berlaku adalah batas akun pengambilan data; batas bulanan SAS tidak menghentikan pengambilan (permintaan 4 Des 2026).
-        $remainingUsd = $pemakaian['batas_usd'] - $monthlyUsageUsd - $terbukaUsd - $terbukaLainUsd;
+        // Buku tidak mencatat key tiap run, jadi seluruh cadangan yang masih terbuka dianggap milik akun ini (lebih hati-hati).
+        $remainingUsd = $pemakaian['batas_usd'] - $pemakaian['terpakai_usd'] - $terbukaUsd - $terbukaLainUsd;
         if ($remainingUsd < 0.01) {
-            throw new RuntimeException('Batas kredit bulanan akun pengambilan data sudah tercapai. Pengambilan tidak dijalankan.');
+            throw new AkunApifyTidakSiap('Batas kredit bulanan akun pengambilan data sudah tercapai. Pengambilan tidak dijalankan.');
         }
 
         $kini = now('Asia/Jakarta');
@@ -397,12 +443,65 @@ class ApifyBudget
         }
     }
 
-    /** @return array{batas_usd: float, terpakai_usd: float, unit_komputasi: ?float, mulai: ?string, akhir: ?string} */
-    public function pemakaianAkun(): array
+    /** Pemakaian akun dari key pertama yang terbaca. */
+    public function pemakaianAktif(): array
     {
-        $token = config('services.apify.token');
+        $tolak = null;
+        foreach (TokenApify::urutan() as $token) {
+            try {
+                return $this->pemakaianAkun($token);
+            } catch (AkunApifyTidakSiap $galat) {
+                $tolak ??= $galat;
+            }
+        }
+
+        throw $tolak ?? new RuntimeException('APIFY_TOKEN belum diatur.');
+    }
+
+    /**
+     * Pemakaian gabungan semua key, untuk snapshot. Beberapa key dari akun yang sama dihitung satu kali. Tanggal siklus mengikuti key
+     * pertama (null bila key itu tidak terbaca). Key yang tidak terbaca dilewati dan tercatat di 'rincian'; galat hanya bila semuanya gagal.
+     */
+    public function pemakaianSemua(): array
+    {
+        $akun = $rincian = [];
+        $hitung = 0.0;
+        $utama = $tolak = null;
+        foreach (TokenApify::semua() as $i => $token) {
+            $nomor = $i + 1;
+            try {
+                $baca = $this->pemakaianAkun($token);
+            } catch (RuntimeException $galat) {
+                $tolak ??= $galat;
+                $rincian[] = "Key ke-{$nomor}: GAGAL. {$galat->getMessage()}";
+
+                continue;
+            }
+            $utama = $i === 0 ? $baca : $utama;
+            $hitung = max($hitung, $baca['hitung_usd']);
+            $rincian[] = sprintf('Key ke-%d: terpakai $%.2f dari $%.2f%s', $nomor, $baca['terpakai_usd'], $baca['batas_usd'],
+                isset($akun[$baca['akun']]) ? ' (akun yang sama dengan key sebelumnya, tidak menambah kuota)' : '');
+            $akun[$baca['akun']] ??= $baca + ['harga' => rescue(fn () => $this->hargaDasarBulanan($token), null, false)];
+        }
+        if ($akun === []) {
+            throw $tolak ?? new RuntimeException('APIFY_TOKEN belum diatur.');
+        }
+        $jumlah = fn (string $kolom) => ($isi = array_filter(array_column($akun, $kolom), 'is_numeric')) === [] ? null : (float) array_sum($isi);
+
+        return ['batas_usd' => $jumlah('batas_usd'), 'terpakai_usd' => $jumlah('terpakai_usd'), 'hitung_usd' => $hitung,
+            'unit_komputasi' => $jumlah('unit_komputasi'), 'harga_dasar_usd' => $jumlah('harga'),
+            'mulai' => $utama['mulai'] ?? null, 'akhir' => $utama['akhir'] ?? null, 'rincian' => $rincian];
+    }
+
+    /**
+     * terpakai_usd = angka akun key ini; hitung_usd = hitungan gabungan semua akun (lihat hitunganGabungan).
+     *
+     * @return array{akun: string, batas_usd: float, terpakai_usd: float, hitung_usd: float, unit_komputasi: ?float, mulai: ?string, akhir: ?string}
+     */
+    public function pemakaianAkun(string $token): array
+    {
         $baseUrl = rtrim((string) config('services.apify.base_url'), '/');
-        if (! is_string($token) || $token === '' || $baseUrl === '') {
+        if ($token === '' || $baseUrl === '') {
             throw new RuntimeException('Pemakaian kredit tidak bisa dicek. Token atau alamat layanan pengambilan data belum tersedia.');
         }
 
@@ -418,6 +517,12 @@ class ApifyBudget
             throw new RuntimeException('Batas dan pemakaian bulanan pengambilan data tidak bisa dicek.');
         }
 
+        if ($response->clientError()) {
+            // Key ini ditolak; key lain mungkin masih bisa. Gangguan jaringan atau server (5xx) mengenai semua key, jadi tidak dialihkan.
+            TokenApify::tolak($token, $response->status());
+
+            throw new AkunApifyTidakSiap("Batas dan pemakaian bulanan pengambilan data tidak bisa dicek (HTTP {$response->status()}).");
+        }
         if (! $response->successful()) {
             throw new RuntimeException('Batas dan pemakaian bulanan pengambilan data tidak bisa dicek.');
         }
@@ -438,26 +543,77 @@ class ApifyBudget
             throw new RuntimeException('Angka batas atau pemakaian bulanan pengambilan data tidak bisa dibaca.');
         }
 
-        // Tiap bacaan disimpan, juga yang berujung penolakan: titik awal jam dan hari dihitung dari sini (titikAwal).
-        DB::table('bacaan_akun')->insert(['terpakai_usd' => (float) $monthlyUsageUsd, 'dibaca_pada' => now()]);
+        $mulai = $this->tanggalAman(data_get($data, 'monthlyUsageCycle.startAt'));
+        $akun = $this->idAkun($token);
 
         return [
+            'akun' => $akun,
+            'hitung_usd' => $this->hitunganGabungan($akun, (float) $monthlyUsageUsd, $mulai),
             'batas_usd' => (float) $accountCeilingUsd,
             'terpakai_usd' => (float) $monthlyUsageUsd,
             'unit_komputasi' => is_numeric(data_get($data, 'current.monthlyActorComputeUnits'))
                 && is_finite((float) data_get($data, 'current.monthlyActorComputeUnits'))
                 ? (float) data_get($data, 'current.monthlyActorComputeUnits')
                 : null,
-            'mulai' => $this->tanggalAman(data_get($data, 'monthlyUsageCycle.startAt')),
+            'mulai' => $mulai,
             'akhir' => $this->tanggalAman(data_get($data, 'monthlyUsageCycle.endAt')),
         ];
     }
 
-    public function hargaDasarBulanan(): float
+    /**
+     * Hitungan pemakaian gabungan semua akun yang hanya naik: tiap bacaan menambah selisihnya dari bacaan terakhir akun yang sama.
+     * Pindah key atau siklus tagihan baru jadi tidak terbaca sebagai lonjakan atau penurunan. Key baru mulai dari 0 tambahan, karena
+     * pemakaian sebelum key itu dipasang bukan pemakaian aplikasi hari ini.
+     */
+    private function hitunganGabungan(string $akun, float $terpakaiUsd, ?string $mulai): float
     {
-        $token = config('services.apify.token');
+        $cache = Cache::store('database');
+        try {
+            return $cache->lock('apify:hitungan-kunci', 10)->block(5, function () use ($cache, $akun, $terpakaiUsd, $mulai) {
+                $isi = $cache->get('apify:hitungan');
+                if (! is_array($isi)) {
+                    // Pertama kali, atau cache dikosongkan: lanjut dari bacaan terakhir di basis data.
+                    $terakhir = DB::table('bacaan_akun')->orderByDesc('dibaca_pada')->orderByDesc('id')->value('terpakai_usd');
+                    $isi = ['total' => max((float) $terakhir, $terpakaiUsd), 'akun' => []];
+                }
+                $lama = $isi['akun'][$akun] ?? null;
+                if ($lama !== null) {
+                    // Bacaan proses lain bisa sampai terbalik urutannya; dalam siklus yang sama angka lama yang lebih besar dipertahankan.
+                    $isi['total'] += $lama['mulai'] === $mulai ? max(0.0, $terpakaiUsd - $lama['usd']) : $terpakaiUsd;
+                }
+                $isi['akun'][$akun] = ['mulai' => $mulai, 'usd' => $lama !== null && $lama['mulai'] === $mulai ? max($lama['usd'], $terpakaiUsd) : $terpakaiUsd];
+                $cache->forever('apify:hitungan', $isi);
+                // Tiap bacaan disimpan, juga yang berujung penolakan: titik awal jam dan hari dihitung dari sini (titikAwal).
+                DB::table('bacaan_akun')->insert(['terpakai_usd' => $isi['total'], 'dibaca_pada' => now()]);
+
+                return (float) $isi['total'];
+            });
+        } catch (LockTimeoutException) {
+            throw new RuntimeException('Hitungan kredit sedang dipakai proses lain. Pengambilan tidak dijalankan.');
+        }
+    }
+
+    /** ID akun Apify pemilik key, supaya beberapa key dari akun yang sama tidak dihitung ganda. Tidak terbaca: dianggap akun sendiri. */
+    private function idAkun(string $token): string
+    {
+        $kunci = 'apify:id-akun:'.TokenApify::sidik($token);
+        $id = Cache::store('database')->get($kunci);
+        if (! is_string($id)) {
+            $id = rescue(fn () => Http::withToken($token)->acceptJson()->timeout(20)
+                ->get(rtrim((string) config('services.apify.base_url'), '/').'/users/me')->json('data.id'), null, false);
+            if (! is_string($id) || $id === '') {
+                return 'key:'.TokenApify::sidik($token);
+            }
+            Cache::store('database')->put($kunci, $id, now()->addDays(30));
+        }
+
+        return $id;
+    }
+
+    public function hargaDasarBulanan(string $token): float
+    {
         $baseUrl = rtrim((string) config('services.apify.base_url'), '/');
-        if (! is_string($token) || $token === '' || $baseUrl === '') {
+        if ($token === '' || $baseUrl === '') {
             throw new RuntimeException('Paket akun pengambilan data tidak bisa dicek.');
         }
 

@@ -20,6 +20,7 @@ use RuntimeException;
  *
  * Perilaku:
  * - Platform tanpa ID aktor dilewati: mengembalikan daftar kosong tanpa panggilan API, dan dicatat sebagai peringatan.
+ * - Key yang ditolak (401, 402, 403, 429) otomatis diganti key berikutnya, lihat TokenApify dan kirim().
  * - Token hanya dikirim di header Authorization: Bearer. Token tidak pernah masuk URL atau log.
  * - Respons non-2xx melempar RuntimeException. Kegagalan dibuat terlihat, tidak diam-diam dianggap "tidak ada konten".
  * - Hanya field publik yang dipetakan (tautan, handle, teks, views, likes, comments, engagement, waktu unggah).
@@ -435,7 +436,7 @@ class ApifySumberKonten implements SumberKontenAdapter
     {
         $mentah = null;
         try {
-            $items = array_slice($this->bacaDataset($run['dataset'], $run['platform'], $sejak, $mentah), 0, $run['maks']);
+            $items = array_slice($this->bacaDataset($run['dataset'], $run['platform'], $sejak, $mentah, $run['token']), 0, $run['maks']);
         } catch (\Throwable $galat) {
             $stat['gagal']++;
             $stat['galat'] = mb_substr($galat->getMessage(), 0, 200);
@@ -533,12 +534,14 @@ class ApifySumberKonten implements SumberKontenAdapter
         return $rencana;
     }
 
-    /** Izin anggaran untuk satu run; ditolak berarti run ini dan sisanya tidak dijalankan. */
-    private function izinkanRun(string $aktor, array $run, Platform $platform, ?int $detikAsinkron = null): array
+    /**
+     * Izin anggaran untuk satu run; ditolak berarti run ini dan sisanya tidak dijalankan.
+     * $kecuali: key yang sudah ditolak untuk run ini. 'ulang' dipakai kirim() untuk meminta izin lagi dengan key berikutnya.
+     */
+    private function izinkanRun(string $aktor, array $run, Platform $platform, ?int $detikAsinkron = null, array $kecuali = []): array
     {
         try {
-            $token = $this->token();
-            $permit = app(ApifyBudget::class)->authorizeRun($platform->value, $aktor, $run['jumlah'], $run['kata']);
+            $permit = app(ApifyBudget::class)->authorizeRun($platform->value, $aktor, $run['jumlah'], $run['kata'], $kecuali);
         } catch (RuntimeException $galat) {
             throw new PermitApifyDitolak($galat->getMessage(), 0, $galat);
         }
@@ -548,7 +551,8 @@ class ApifySumberKonten implements SumberKontenAdapter
         }
         [$url, $input] = $this->permintaan($aktor, $run['input'], $permit, $detikAsinkron);
 
-        return ['url' => $url, 'input' => $input, 'permit' => $permit, 'token' => $token];
+        return ['url' => $url, 'input' => $input, 'permit' => $permit, 'token' => $permit['token'], 'kecuali' => $kecuali,
+            'ulang' => fn (array $kecuali) => $this->izinkanRun($aktor, $run, $platform, $detikAsinkron, $kecuali)];
     }
 
     /**
@@ -558,8 +562,9 @@ class ApifySumberKonten implements SumberKontenAdapter
      */
     public function runMentah(Platform $platform, string $aktor, array $input, int $jumlah): array
     {
-        $run = $this->izinkanRun($aktor, ['input' => $input, 'jumlah' => $jumlah, 'kata' => $jumlah], $platform);
-        $respons = $this->kirim([$run])[0];
+        $siap = [$this->izinkanRun($aktor, ['input' => $input, 'jumlah' => $jumlah, 'kata' => $jumlah], $platform)];
+        $respons = $this->kirim($siap)[0];
+        $run = $siap[0];
         $this->tutup($run['permit'], $respons);
         if ($respons instanceof \Throwable || ! $respons->successful() || ! is_array($respons->json())) {
             throw new RuntimeException("Layanan pengambilan data tidak mengembalikan hasil untuk {$platform->value}.");
@@ -569,12 +574,56 @@ class ApifySumberKonten implements SumberKontenAdapter
     }
 
     /**
+     * Kirim run; yang ditolak karena key atau akunnya (TokenApify::bisaDialihkan) dikirim lagi dengan key berikutnya sampai key habis.
+     * Penolakan itu terjadi sebelum run dibuat, jadi cadangan lamanya ditutup tanpa biaya. $siap diperbarui: izin dan key yang
+     * dibaca pemanggil sesudahnya adalah yang benar-benar dipakai.
+     *
+     * @return array<int, Response|\Throwable>
+     */
+    private function kirim(array &$siap): array
+    {
+        $respons = $this->kirimSekali($siap);
+        $periksa = array_keys($siap);
+        while ($periksa !== []) {
+            $alih = [];
+            foreach ($periksa as $i) {
+                $r = $respons[$i];
+                if (! $r instanceof Response || ! TokenApify::bisaDialihkan($r->status())) {
+                    continue;
+                }
+                $token = $siap[$i]['token'];
+                TokenApify::tolak($token, $r->status());
+                $kecuali = [...$siap[$i]['kecuali'], $token];
+                if (TokenApify::urutan($kecuali) === []) {
+                    continue;
+                }
+                ApifyBudget::selesai($siap[$i]['permit']['buku'] ?? null, 0);
+                try {
+                    $siap[$i] = ($siap[$i]['ulang'])($kecuali) + $siap[$i];
+                } catch (RuntimeException $galat) {
+                    Log::warning('Key Apify ke-'.TokenApify::nomor($token)." ditolak (HTTP {$r->status()}) dan tidak ada key pengganti: ".mb_substr($galat->getMessage(), 0, 160));
+
+                    continue;
+                }
+                Log::warning('Key Apify ke-'.TokenApify::nomor($token)." ditolak (HTTP {$r->status()}); dialihkan ke key ke-".TokenApify::nomor($siap[$i]['token']).'.');
+                $alih[$i] = $siap[$i];
+            }
+            $periksa = array_keys($alih);
+            foreach ($this->kirimSekali(array_values($alih)) as $n => $r) {
+                $respons[$periksa[$n]] = $r;
+            }
+        }
+
+        return $respons;
+    }
+
+    /**
      * Satu run: dengan ulang 429. Banyak run: paralel lewat Http::pool tanpa ulang (429 dihitung gagal, dicoba lagi
      * siklus berikutnya).
      *
      * @return array<int, Response|\Throwable>
      */
-    private function kirim(array $siap): array
+    private function kirimSekali(array $siap): array
     {
         $timeout = (int) config('services.apify.timeout', 120);
         if (count($siap) === 1) {
@@ -629,7 +678,10 @@ class ApifySumberKonten implements SumberKontenAdapter
                     break;
                 }
             }
-            $respons = $siap === [] ? [] : array_combine(array_keys($siap), $this->kirim(array_values($siap)));
+            $urut = array_keys($siap);
+            $siap = array_values($siap);
+            $respons = $this->kirim($siap);
+            [$siap, $respons] = [array_combine($urut, $siap), array_combine($urut, $respons)];
 
             foreach ($siap as $i => $run) {
                 $this->tutup($run['permit'], $respons[$i]);
@@ -711,40 +763,42 @@ class ApifySumberKonten implements SumberKontenAdapter
     /** $itemDiminta: jumlah item seluruh run bila batas di input berlaku per URL (banyak akun dalam satu run). */
     private function jalankanAktor(string $aktor, array $input, Platform $platform, CarbonInterface $sejak, ?CarbonInterface $sampai = null, ?int $itemDiminta = null): array
     {
-        $token = $this->token();
-        $permit = app(ApifyBudget::class)->authorizeRun($platform->value, $aktor, $itemDiminta ?? $this->batasItemDiminta($input));
-        if ((int) ($input['pages'] ?? 0) > 0) {
-            // Bertarif per halaman: lihat rencanaRun().
-            $permit['maxItems'] = max($permit['maxItems'], (int) $input['pages'] * self::ITEM_PER_HALAMAN);
-        }
-        [$url, $input] = $this->permintaan($aktor, $input, $permit);
-        $timeout = (int) config('services.apify.timeout', 120);
+        $izin = function (array $kecuali) use (&$izin, $aktor, $input, $platform, $itemDiminta): array {
+            $permit = app(ApifyBudget::class)->authorizeRun($platform->value, $aktor, $itemDiminta ?? $this->batasItemDiminta($input), 1, $kecuali);
+            if ((int) ($input['pages'] ?? 0) > 0) {
+                // Bertarif per halaman: lihat rencanaRun().
+                $permit['maxItems'] = max($permit['maxItems'], (int) $input['pages'] * self::ITEM_PER_HALAMAN);
+            }
+            [$url, $isi] = $this->permintaan($aktor, $input, $permit);
 
-        // Hanya 429 yang diulang: permintaan itu ditolak sebelum Actor jalan, jadi tidak ada biaya ganda.
-        $respons = null;
-        try {
-            $respons = Http::withToken($token)
-                ->asJson()
-                ->acceptJson()
-                ->timeout($timeout)
-                ->retry(3, fn (int $ke, \Throwable $galat) => $this->jedaUlangMs($ke, $galat),
-                    fn (\Throwable $galat) => $galat instanceof RequestException && $galat->response->status() === 429, throw: false)
-                ->post($url, $input);
-        } finally {
-            $this->tutup($permit, $respons);
+            return ['url' => $url, 'input' => $isi, 'permit' => $permit, 'token' => $permit['token'], 'kecuali' => $kecuali, 'ulang' => $izin];
+        };
+        $siap = [$izin([])];
+        $respons = $this->kirim($siap)[0];
+        $permit = $siap[0]['permit'];
+        $this->tutup($permit, $respons);
+        if ($respons instanceof \Throwable) {
+            throw $respons;
         }
 
         return $this->hasilRespons($respons, $platform, $sejak, $sampai, $permit);
     }
 
-    private function token(): string
+    /** Dataset hanya terbaca oleh akun yang membuatnya: cari key yang bisa membukanya. */
+    private function tokenDataset(string $id): string
     {
-        $token = config('services.apify.token');
-        if (! is_string($token) || $token === '') {
-            throw new RuntimeException('APIFY_TOKEN belum diatur.');
+        $tokens = TokenApify::urutan();
+        if (count($tokens) > 1) {
+            foreach ($tokens as $token) {
+                $respons = rescue(fn () => Http::withToken($token)->acceptJson()->timeout(30)
+                    ->get(rtrim((string) config('services.apify.base_url'), '/').'/datasets/'.rawurlencode($id)), null, false);
+                if ($respons?->successful()) {
+                    return $token;
+                }
+            }
         }
 
-        return $token;
+        return TokenApify::utama();
     }
 
     /**
@@ -826,7 +880,7 @@ class ApifySumberKonten implements SumberKontenAdapter
     public function waktuDataset(string $id): ?Carbon
     {
         try {
-            $waktu = Http::withToken((string) config('services.apify.token'))->acceptJson()->timeout(30)
+            $waktu = Http::withToken($this->tokenDataset($id))->acceptJson()->timeout(30)
                 ->get(rtrim((string) config('services.apify.base_url'), '/').'/datasets/'.rawurlencode($id))->json('data.createdAt');
 
             return is_string($waktu) ? Carbon::parse($waktu)->utc() : null;
@@ -835,13 +889,9 @@ class ApifySumberKonten implements SumberKontenAdapter
         }
     }
 
-    public function bacaDataset(string $id, Platform $platform, CarbonInterface $sejak, ?int &$mentah = null): array
+    public function bacaDataset(string $id, Platform $platform, CarbonInterface $sejak, ?int &$mentah = null, ?string $token = null): array
     {
-        $token = config('services.apify.token');
-        if (! is_string($token) || $token === '') {
-            throw new RuntimeException('APIFY_TOKEN belum diatur.');
-        }
-
+        $token ??= $this->tokenDataset($id);
         $url = rtrim((string) config('services.apify.base_url'), '/').'/datasets/'.rawurlencode($id).'/items';
         $hasil = [];
         $offset = 0;

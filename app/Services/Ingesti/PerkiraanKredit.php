@@ -166,7 +166,7 @@ class PerkiraanKredit
         if (! is_array($snapshot) || ! is_numeric($snapshot['terpakai_usd'] ?? null) || ! is_numeric($awal) || $batas <= 0) {
             return null;
         }
-        $terpakai = $this->kredit(max(0.0, (float) $snapshot['terpakai_usd'] - (float) $awal));
+        $terpakai = $this->kredit(max(0.0, (float) ($snapshot['hitung_usd'] ?? $snapshot['terpakai_usd']) - (float) $awal));
 
         return ['terpakai' => $terpakai, 'batas' => $batas, 'sisa' => max(0, $batas - $terpakai),
             'persen' => min(100, $terpakai / $batas * 100), 'diambil_pada' => $snapshot['diambil_pada'] ?? null];

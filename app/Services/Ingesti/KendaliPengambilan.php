@@ -135,7 +135,7 @@ class KendaliPengambilan
 
     /**
      * Driver pengambilan data butuh aktor per platform. Token tidak diperiksa di sini: pengambilan dijalankan workflow GitHub
-     * yang memegang APIFY_TOKEN, sedangkan proses web (Vercel) tidak memilikinya. Galat token tetap tercatat di log.
+     * yang memegang API key Apify, sedangkan proses web (Vercel) tidak memilikinya. Galat token tetap tercatat di log.
      */
     private function dikonfigurasi(Platform $platform): bool
     {

@@ -53,10 +53,10 @@ class PenarikanSegera
         return config('ews.sumber.driver') === 'apify' && ApifyBudget::sisaManualUsd(selesaiSaja: true) < 0.01;
     }
 
-    /** Hanya bila server web punya APIFY_TOKEN; tanpa itu permintaan diteruskan ke workflow yang memilikinya. */
+    /** Hanya bila server web punya API key Apify; tanpa itu permintaan diteruskan ke workflow yang memilikinya. */
     public function langsung(): bool
     {
-        return config('ews.penarikan_langsung') && filled(config('services.apify.token'));
+        return config('ews.penarikan_langsung') && TokenApify::ada();
     }
 
     /** Ada permintaan menunggu yang belum basi, atau siklus sedang berjalan. */
