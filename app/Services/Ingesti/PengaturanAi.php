@@ -16,6 +16,9 @@ class PengaturanAi
 
     public function aktif(): ?array
     {
+        if ($key = config('services.ai.groq_key')) {
+            return ['provider' => 'groq', 'model' => 'openai/gpt-oss-20b', 'api_key' => $key];
+        }
         $nilai = Pengaturan::find(self::KUNCI)?->nilai;
         $provider = $nilai['provider'] ?? null;
         $model = $nilai['model'] ?? null;
@@ -41,6 +44,9 @@ class PengaturanAi
     /** Alasan klasifikasi autonomus tidak berjalan di proses ini, atau null bila aktif. */
     public function alasanNonaktif(): ?string
     {
+        if (config('services.ai.groq_key')) {
+            return null;
+        }
         $nilai = Pengaturan::find(self::KUNCI)?->nilai;
         if (! ($nilai['enabled'] ?? false) || ! is_string($nilai['provider'] ?? null) || ! is_string($nilai['model'] ?? null) || $nilai['model'] === '') {
             return 'belum diaktifkan di Sistem › Autonomus';

@@ -6,6 +6,7 @@ use App\Services\Sentimen\SentimenLeksikon;
 use App\Support\Kategori;
 use GuzzleHttp\Handler\CurlHandler;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\DB;
 
 class KlasifikasiAi
 {
@@ -533,6 +534,10 @@ class KlasifikasiAi
 
             return null;
         }
+        if ($provider === 'groq') {
+            $payload['reasoning_effort'] = 'low';   // agar JSON tidak terpotong
+            sleep(7);                               // maksimal 10 request per menit
+        }
         $respons = $request->post($endpoint, $payload);
         if (! $respons->successful()) {
             $kuota->catatBiaya(null);
@@ -544,6 +549,12 @@ class KlasifikasiAi
             return null;
         }
         $kuota->catatBiaya($respons->json('usage'));
+        $totalTokens = (int) data_get($respons->json('usage'), 'total_tokens', 0);
+
+        DB::table('ai_token')->insert([
+            'token' => $totalTokens,
+            'created_at' => now(),
+        ]);
         $konten = $respons->json('choices.0.message.content');
 
         return is_string($konten) && trim($konten) !== '' ? trim($konten) : null;

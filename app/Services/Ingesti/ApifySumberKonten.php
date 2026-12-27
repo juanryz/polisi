@@ -739,6 +739,7 @@ class ApifySumberKonten implements SumberKontenAdapter
 
     private function token(): string
     {
+        app(PengelolaTokenApify::class)->pilih();
         $token = config('services.apify.token');
         if (! is_string($token) || $token === '') {
             throw new RuntimeException('APIFY_TOKEN belum diatur.');

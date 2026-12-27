@@ -2,7 +2,7 @@
 
 return [
 
-    'ai' => ['encryption_key' => env('POLISI_AI_ENCRYPTION_KEY')],
+    'ai' => ['encryption_key' => env('POLISI_AI_ENCRYPTION_KEY'), 'groq_key' => env('GROK_KEY')],
 
     /*
     |--------------------------------------------------------------------------
@@ -51,7 +51,8 @@ return [
     */
 
     'apify' => [
-        'token' => env('APIFY_TOKEN'),
+        'token' => env('APIFY_TOKEN_A'),
+        'tokens' => array_filter([env('APIFY_TOKEN_A'), env('APIFY_TOKEN_B'), env('APIFY_TOKEN_C')]),
         'base_url' => 'https://api.apify.com/v2',
         // Batch satu run untuk banyak kata kunci bisa lebih dari 2 menit; 120 detik membuat TikTok gagal.
         'timeout' => 300,

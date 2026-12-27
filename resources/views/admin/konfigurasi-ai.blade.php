@@ -32,7 +32,13 @@
       <div><dt>Koreksi manual ke negatif</dt><dd>{{ number_format($koreksi['tujuh_hari'], 0, ',', '.') }} dalam 7 hari, {{ number_format($koreksi['semua'], 0, ',', '.') }} seluruhnya (dari belum dinilai {{ $koreksi['per_asal']['belum_dinilai'] }}, netral {{ $koreksi['per_asal']['netral'] }}, positif {{ $koreksi['per_asal']['positif'] }})</dd></div>
     </dl>
   </section>
-
+  <section class="card panel">
+  <h3>Token AI per hari</h3>
+  @foreach (DB::table('ai_token')->selectRaw('date(created_at) tgl, sum(token) total')->groupBy('tgl')->orderByDesc('tgl')->limit(7)->get() as $h)
+    <div>{{ $h->tgl }}: {{ number_format($h->total, 0, ',', '.') }} / 200.000</div>
+    <progress max="200000" value="{{ $h->total }}" style="width:100%"></progress>
+  @endforeach
+  </section>
   @if (! empty($parameter))@include('admin._parameter-grup', ['kodeGrup' => ['autonomus']])@endif
 </div>
 @endsection
