@@ -46,3 +46,4 @@ infra/backups/
 .env.*
 
 /database/*.sqlite*
+PRD_Polisi.pdf
