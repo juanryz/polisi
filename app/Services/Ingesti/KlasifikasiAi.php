@@ -13,6 +13,7 @@ class KlasifikasiAi
         'openai' => 'https://api.openai.com/v1/chat/completions',
         'deepseek' => 'https://api.deepseek.com/chat/completions',
         'groq' => 'https://api.groq.com/openai/v1/chat/completions',
+        'gemini' => 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
     ];
 
     /** Definisi sentimen dari klien (7 Des 2026, menggantikan 6 Des): diukur dari citra Polri; dipakai penilaian pertama dan cek ulang supaya tidak berbeda. */
@@ -520,6 +521,8 @@ class KlasifikasiAi
         $payload = ['model' => $model, 'messages' => $pesan];
         if ($provider === 'deepseek') {
             $payload += ($json ? ['response_format' => ['type' => 'json_object']] : []) + ['max_tokens' => $maksToken, 'thinking' => ['type' => 'disabled']];
+        } elseif ($provider === 'gemini') {
+            $payload += ($json ? ['response_format' => ['type' => 'json_object']] : []) + ['max_tokens' => $maksToken];
         } elseif (! $custom) {
             $payload += ($json ? ['response_format' => ['type' => 'json_object']] : []) + ['max_completion_tokens' => $maksToken];
         } else {
@@ -544,6 +547,11 @@ class KlasifikasiAi
             return null;
         }
         $kuota->catatBiaya($respons->json('usage'));
+        try {
+            app(CatatTokenAi::class)->catat($provider, $model, $respons->json('usage'));
+        } catch (\Throwable $galat) {
+            \Illuminate\Support\Facades\Log::warning('Pencatatan token AI gagal: '.class_basename($galat));
+        }
         $konten = $respons->json('choices.0.message.content');
 
         return is_string($konten) && trim($konten) !== '' ? trim($konten) : null;

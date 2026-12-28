@@ -840,8 +840,67 @@ class AdminController extends Controller
             ->selectRaw('cek_ulang, count(*) as jumlah, sum(case when cek_ulang_berubah then 1 else 0 end) as berubah')
             ->groupBy('cek_ulang')->get()->keyBy('cek_ulang');
 
-        return view('admin.konfigurasi-ai', ['ai' => $ai->untukForm(), 'cekUlang' => $cekUlang, 'koreksi' => \App\Models\KoreksiSentimen::ringkasan(),
-            'parameter' => $request->user()->punyaHak(Hak::AdminParameter) ? app(ParameterService::class)->daftar() : []]);
+        $hariIni = now('Asia/Jakarta')->startOfDay();
+        $barisToken = DB::table('ai_token_harian')
+            ->where('tanggal', '>=', $hariIni->copy()->subDays(13)->toDateString())
+            ->orderBy('tanggal')->orderBy('provider')->orderBy('model')
+            ->get();
+
+        $trenToken = [];
+        for ($i = 13; $i >= 0; $i--) {
+            $trenToken[$hariIni->copy()->subDays($i)->toDateString()] = ['masuk' => 0, 'keluar' => 0, 'total' => 0, 'panggilan' => 0, 'rincian' => []];
+        }
+        $perModel = [];
+        $totalMasuk = 0;
+        $totalKeluar = 0;
+        $totalPanggilan = 0;
+        foreach ($barisToken as $baris) {
+            $tgl = substr((string) $baris->tanggal, 0, 10);
+            $masuk = (int) $baris->token_masuk;
+            $keluar = (int) $baris->token_keluar;
+            $panggilan = (int) $baris->panggilan;
+            $total = $masuk + $keluar;
+            if (isset($trenToken[$tgl])) {
+                $trenToken[$tgl]['masuk'] += $masuk;
+                $trenToken[$tgl]['keluar'] += $keluar;
+                $trenToken[$tgl]['total'] += $total;
+                $trenToken[$tgl]['panggilan'] += $panggilan;
+                $trenToken[$tgl]['rincian'][] = [
+                    'provider' => $baris->provider,
+                    'model' => $baris->model,
+                    'masuk' => $masuk,
+                    'keluar' => $keluar,
+                    'total' => $total,
+                    'panggilan' => $panggilan,
+                ];
+            }
+            $kunciModel = $baris->provider.'|'.$baris->model;
+            $perModel[$kunciModel] ??= ['provider' => $baris->provider, 'model' => $baris->model, 'masuk' => 0, 'keluar' => 0, 'total' => 0, 'panggilan' => 0];
+            $perModel[$kunciModel]['masuk'] += $masuk;
+            $perModel[$kunciModel]['keluar'] += $keluar;
+            $perModel[$kunciModel]['total'] += $total;
+            $perModel[$kunciModel]['panggilan'] += $panggilan;
+            $totalMasuk += $masuk;
+            $totalKeluar += $keluar;
+            $totalPanggilan += $panggilan;
+        }
+        uasort($perModel, fn (array $a, array $b) => $b['total'] <=> $a['total']);
+
+        return view('admin.konfigurasi-ai', [
+            'ai' => $ai->untukForm(),
+            'cekUlang' => $cekUlang,
+            'koreksi' => \App\Models\KoreksiSentimen::ringkasan(),
+            'tokenAi' => [
+                'tren' => $trenToken,
+                'maks' => max(1, max(array_column($trenToken, 'total'))),
+                'masuk' => $totalMasuk,
+                'keluar' => $totalKeluar,
+                'total' => $totalMasuk + $totalKeluar,
+                'panggilan' => $totalPanggilan,
+                'per_model' => array_values($perModel),
+            ],
+            'parameter' => $request->user()->punyaHak(Hak::AdminParameter) ? app(ParameterService::class)->daftar() : [],
+        ]);
     }
 
     public function simpanKonfigurasiAi(Request $request, \App\Services\Ingesti\PengaturanAi $ai): RedirectResponse

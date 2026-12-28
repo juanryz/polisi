@@ -33,6 +33,96 @@
     </dl>
   </section>
 
+  <section class="card panel" id="token-ai" aria-labelledby="judul-token-ai">
+    @php
+      $formatRingkas = fn (int $n): string => match (true) {
+          $n >= 1_000_000 => rtrim(rtrim(number_format($n / 1_000_000, 1, ',', '.'), '0'), ',').' jt',
+          $n >= 1_000 => rtrim(rtrim(number_format($n / 1_000, 1, ',', '.'), '0'), ',').' rb',
+          default => number_format($n, 0, ',', '.'),
+      };
+      $labelHari = fn (string $tgl) => \Illuminate\Support\Carbon::parse($tgl, 'Asia/Jakarta')->locale('id')->translatedFormat('l, j M Y');
+    @endphp
+    <div class="panel-head">
+      <div>
+        <h3 id="judul-token-ai">Pemakaian token AI (14 hari)</h3>
+        <p class="sub">Akumulasi token masuk dan keluar harian (WIB) dari respons sukses yang membawa data usage.</p>
+      </div>
+      <span class="sub">total {{ number_format($tokenAi['total'], 0, ',', '.') }} · {{ number_format($tokenAi['panggilan'], 0, ',', '.') }} panggilan</span>
+    </div>
+    <div class="ai-token-legenda" aria-hidden="true">
+      <span><i class="is-masuk"></i>Token masuk: {{ number_format($tokenAi['masuk'], 0, ',', '.') }}</span>
+      <span><i class="is-keluar"></i>Token keluar: {{ number_format($tokenAi['keluar'], 0, ',', '.') }}</span>
+    </div>
+    <div class="pg-chart">
+      <div class="pg-cols empat-belas">
+        @foreach ($tokenAi['tren'] as $tanggal => $hari)
+          @php
+            $tMasuk = $hari['masuk'] / $tokenAi['maks'] * 85;
+            $tKeluar = $hari['keluar'] / $tokenAi['maks'] * 85;
+          @endphp
+          <div class="pg-col ai-tok-col" tabindex="0" aria-label="{{ $labelHari($tanggal) }}: {{ number_format($hari['total'], 0, ',', '.') }} token (masuk {{ number_format($hari['masuk'], 0, ',', '.') }}, keluar {{ number_format($hari['keluar'], 0, ',', '.') }}, {{ number_format($hari['panggilan'], 0, ',', '.') }} panggilan)">
+            <span class="pg-info" role="tooltip">
+              <b>{{ $labelHari($tanggal) }}</b>
+              <span><em>Masuk</em>{{ number_format($hari['masuk'], 0, ',', '.') }}</span>
+              <span><em>Keluar</em>{{ number_format($hari['keluar'], 0, ',', '.') }}</span>
+              <span><em>Total</em>{{ number_format($hari['total'], 0, ',', '.') }}</span>
+              <span><em>Panggilan</em>{{ number_format($hari['panggilan'], 0, ',', '.') }}</span>
+              @if ($hari['rincian'] !== [])
+                <small class="ai-tok-tip-sep">Per provider / model</small>
+                @foreach ($hari['rincian'] as $r)
+                  <span><em>{{ $r['provider'] }} / {{ $r['model'] }}</em>{{ number_format($r['total'], 0, ',', '.') }}</span>
+                @endforeach
+              @else
+                <small>Tidak ada pemakaian token</small>
+              @endif
+            </span>
+            <span class="n">{{ $hari['total'] > 0 ? $formatRingkas($hari['total']) : '0' }}</span>
+            <div class="ai-tok-bar">
+              @if ($hari['keluar'] > 0)<i class="is-keluar" style="height: {{ max(0.5, $tKeluar) }}%"></i>@endif
+              @if ($hari['masuk'] > 0)<i class="is-masuk" style="height: {{ max(0.5, $tMasuk) }}%"></i>@endif
+              @if ($hari['total'] === 0)<i class="is-kosong"></i>@endif
+            </div>
+          </div>
+        @endforeach
+      </div>
+      <div class="pg-xlabels empat-belas" aria-hidden="true">
+        @foreach ($tokenAi['tren'] as $tanggal => $hari)
+          <div><b>{{ \Illuminate\Support\Carbon::parse($tanggal, 'Asia/Jakarta')->locale('id')->isoFormat('D MMM') }}</b></div>
+        @endforeach
+      </div>
+    </div>
+    @if ($tokenAi['total'] === 0)
+      <p class="pg-empty">Belum ada pemakaian token tercatat dalam 14 hari terakhir.</p>
+    @else
+      <div class="table-wrap ai-tok-table">
+        <table class="tix pg-tbl">
+          <thead>
+            <tr>
+              <th scope="col">Provider</th>
+              <th scope="col">Model</th>
+              <th scope="col" class="num">Panggilan</th>
+              <th scope="col" class="num">Token masuk</th>
+              <th scope="col" class="num">Token keluar</th>
+              <th scope="col" class="num">Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            @foreach ($tokenAi['per_model'] as $m)
+              <tr>
+                <td>{{ $m['provider'] }}</td>
+                <td><code>{{ $m['model'] }}</code></td>
+                <td class="num">{{ number_format($m['panggilan'], 0, ',', '.') }}</td>
+                <td class="num">{{ number_format($m['masuk'], 0, ',', '.') }}</td>
+                <td class="num">{{ number_format($m['keluar'], 0, ',', '.') }}</td>
+                <td class="num">{{ number_format($m['total'], 0, ',', '.') }}</td>
+              </tr>
+            @endforeach
+          </tbody>
+        </table>
+      </div>
+    @endif
+  </section>
+
   @if (! empty($parameter))@include('admin._parameter-grup', ['kodeGrup' => ['autonomus']])@endif
 </div>
 @endsection

@@ -12,7 +12,7 @@ class PengaturanAi
 {
     private const KUNCI = 'ai.klasifikasi';
 
-    private const PRESET = ['openai' => 'OpenAI (GPT)', 'deepseek' => 'Autonomus', 'groq' => 'Groq'];
+    private const PRESET = ['openai' => 'OpenAI (GPT)', 'deepseek' => 'Autonomus', 'groq' => 'Groq', 'gemini' => 'Google Gemini'];
 
     public function aktif(): ?array
     {
@@ -49,7 +49,7 @@ class PengaturanAi
             return 'kunci belum diisi';
         }
 
-        return $this->aktif() === null ? 'kunci tidak bisa dibuka (SENLERT_AI_ENCRYPTION_KEY belum diisi atau berbeda)' : null;
+        return $this->aktif() === null ? 'kunci tidak bisa dibuka (POLISI_AI_ENCRYPTION_KEY belum diisi atau berbeda)' : null;
     }
 
     public function untukForm(): array
@@ -162,7 +162,7 @@ class PengaturanAi
         $encoded = str_starts_with($key, 'base64:') ? substr($key, 7) : $key;
         $decoded = base64_decode($encoded, true);
         if (! is_string($decoded) || strlen($decoded) !== 32) {
-            throw new DomainException('Kunci pengaman autonomus belum dipasang di server. Minta pengelola server mengisi SENLERT_AI_ENCRYPTION_KEY dengan kunci acak 32 byte (format base64:...), lalu memuat ulang aplikasi.');
+            throw new DomainException('Kunci pengaman autonomus belum dipasang di server. Minta pengelola server mengisi POLISI_AI_ENCRYPTION_KEY dengan kunci acak 32 byte (format base64:...), lalu memuat ulang aplikasi.');
         }
 
         return new Encrypter($decoded, 'AES-256-CBC');
