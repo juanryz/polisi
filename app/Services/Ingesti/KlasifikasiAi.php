@@ -5,10 +5,20 @@ namespace App\Services\Ingesti;
 use App\Services\Sentimen\SentimenLeksikon;
 use App\Support\Kategori;
 use GuzzleHttp\Handler\CurlHandler;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Sleep;
 
 class KlasifikasiAi
 {
+    public const KUNCI_GANGGUAN_TERAKHIR = 'ai.gangguan_terakhir';
+
+    private const KUNCI_GROQ_TERAKHIR = 'ai.groq.terakhir_ms';
+
+    private const KUNCI_GROQ_LOCK = 'ai.groq.jeda';
+
+    private const GROQ_JEDA_MS = 7000;
+
     private const ENDPOINT = [
         'openai' => 'https://api.openai.com/v1/chat/completions',
         'deepseek' => 'https://api.deepseek.com/chat/completions',
@@ -523,15 +533,24 @@ class KlasifikasiAi
             $payload += ($json ? ['response_format' => ['type' => 'json_object']] : []) + ['max_tokens' => $maksToken, 'thinking' => ['type' => 'disabled']];
         } elseif ($provider === 'gemini') {
             $payload += ($json ? ['response_format' => ['type' => 'json_object']] : []) + ['max_tokens' => $maksToken];
+        } elseif ($provider === 'groq') {
+            // reasoning_effort low agar keluaran JSON tidak terpotong oleh token penalaran.
+            $payload += ($json ? ['response_format' => ['type' => 'json_object']] : []) + ['max_completion_tokens' => $maksToken, 'reasoning_effort' => 'low'];
         } elseif (! $custom) {
             $payload += ($json ? ['response_format' => ['type' => 'json_object']] : []) + ['max_completion_tokens' => $maksToken];
         } else {
             $payload['max_tokens'] = $maksToken;
         }
+        // Jeda antar panggilan Groq (maks. 10 req/menit) hanya menunggu sisa waktu sejak panggilan terakhir,
+        // sebelum cadangan kuota diambil, sehingga panggilan pertama atau yang sudah berjarak tidak ikut terblokir.
+        if ($provider === 'groq' && ! $this->tungguJedaGroq($batasDetik)) {
+            return null;
+        }
         // Batas atas biaya panggilan ini dicadangkan sebelum dikirim: token masuk tidak lebih banyak dari byte pesannya,
         // token keluar tidak lebih dari $maksToken. Bila permintaan putus tanpa jawaban, cadangannya tetap terhitung.
         $kuota = app(KuotaAi::class);
         if (! $kuota->ambil(strlen((string) json_encode($pesan)), $maksToken)) {
+            $this->catatGangguan('kuota_lokal', $provider, $model, null);
             \Illuminate\Support\Facades\Log::warning('Penilaian Autonomus dilewati: kuota harian habis.');
 
             return null;
@@ -539,6 +558,9 @@ class KlasifikasiAi
         $respons = $request->post($endpoint, $payload);
         if (! $respons->successful()) {
             $kuota->catatBiaya(null);
+            if ($respons->status() === 429) {
+                $this->catatGangguan('rate_limit', $provider, $model, 429);
+            }
             // Hanya status HTTP yang dicatat (mis. 401 kunci salah, 402 saldo habis, 429 terlalu sering); isi dan kunci tidak.
             // Pesan galat penyedia (tanpa kunci; mis. "model not exist", "invalid max_tokens") dipotong supaya log tetap pendek.
             $pesanGalat = mb_substr(trim((string) ($respons->json('error.message') ?? '')), 0, 200);
@@ -547,6 +569,7 @@ class KlasifikasiAi
             return null;
         }
         $kuota->catatBiaya($respons->json('usage'));
+        $this->hapusGangguan();
         try {
             app(CatatTokenAi::class)->catat($provider, $model, $respons->json('usage'));
         } catch (\Throwable $galat) {
@@ -555,6 +578,76 @@ class KlasifikasiAi
         $konten = $respons->json('choices.0.message.content');
 
         return is_string($konten) && trim($konten) !== '' ? trim($konten) : null;
+    }
+
+    /** Status gangguan kuota/rate limit terakhir (HTTP 429 atau kuota lokal habis), hilang saat ada panggilan sukses. */
+    public static function gangguanTerakhir(): ?array
+    {
+        try {
+            $nilai = Cache::store('database')->get(self::KUNCI_GANGGUAN_TERAKHIR);
+
+            return is_array($nilai) ? $nilai : null;
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    private function tungguJedaGroq(int $batasDetik): bool
+    {
+        $tungguMs = 0;
+        $bisaKirim = true;
+        try {
+            Cache::store('database')->lock(self::KUNCI_GROQ_LOCK, 5)->block(3, function () use ($batasDetik, &$tungguMs, &$bisaKirim): void {
+                $sekarangMs = (int) round(microtime(true) * 1000);
+                $terakhirMs = (int) Cache::store('database')->get(self::KUNCI_GROQ_TERAKHIR, 0);
+                $jadwalMs = max($sekarangMs, $terakhirMs + self::GROQ_JEDA_MS);
+                $selisih = $jadwalMs - $sekarangMs;
+                if ($selisih > $batasDetik * 1000) {
+                    $bisaKirim = false;
+
+                    return;
+                }
+                $tungguMs = $selisih;
+                Cache::store('database')->put(self::KUNCI_GROQ_TERAKHIR, $jadwalMs, 60);
+            });
+        } catch (\Throwable) {
+            return true;
+        }
+
+        if (! $bisaKirim) {
+            \Illuminate\Support\Facades\Log::warning('Panggilan Groq dilewati: antrean jeda melebihi batas waktu.');
+
+            return false;
+        }
+        if ($tungguMs > 0) {
+            Sleep::for($tungguMs)->milliseconds();
+        }
+
+        return true;
+    }
+
+    private function catatGangguan(string $jenis, string $provider, string $model, ?int $statusHttp): void
+    {
+        try {
+            Cache::store('database')->forever(self::KUNCI_GANGGUAN_TERAKHIR, [
+                'jenis' => $jenis,
+                'provider' => substr($provider, 0, 50),
+                'model' => substr($model, 0, 120),
+                'status_http' => $statusHttp,
+                'waktu' => now()->toIso8601String(),
+            ]);
+        } catch (\Throwable) {
+            // Fail-open: gangguan pencatatan status tidak boleh memutus alur klasifikasi.
+        }
+    }
+
+    private function hapusGangguan(): void
+    {
+        try {
+            Cache::store('database')->forget(self::KUNCI_GANGGUAN_TERAKHIR);
+        } catch (\Throwable) {
+            // Fail-open.
+        }
     }
 
     public static function punyaTeksUntukPenilaian(?string $teks): bool

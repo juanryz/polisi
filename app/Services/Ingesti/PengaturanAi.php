@@ -14,9 +14,15 @@ class PengaturanAi
 
     private const PRESET = ['openai' => 'OpenAI (GPT)', 'deepseek' => 'Autonomus', 'groq' => 'Groq', 'gemini' => 'Google Gemini'];
 
+    private const GROQ_DEFAULT_MODEL = 'openai/gpt-oss-20b';
+
     public function aktif(): ?array
     {
         $nilai = Pengaturan::find(self::KUNCI)?->nilai;
+        if (! $this->pengaturanUiTersimpan($nilai)) {
+            return $this->cadanganGroqEnv();
+        }
+
         $provider = $nilai['provider'] ?? null;
         $model = $nilai['model'] ?? null;
         if (! ($nilai['enabled'] ?? false) || ! is_string($provider) || ! is_string($model) || $model === '') {
@@ -42,6 +48,9 @@ class PengaturanAi
     public function alasanNonaktif(): ?string
     {
         $nilai = Pengaturan::find(self::KUNCI)?->nilai;
+        if (! $this->pengaturanUiTersimpan($nilai)) {
+            return $this->cadanganGroqEnv() !== null ? null : 'belum diaktifkan di Sistem › Autonomus';
+        }
         if (! ($nilai['enabled'] ?? false) || ! is_string($nilai['provider'] ?? null) || ! is_string($nilai['model'] ?? null) || $nilai['model'] === '') {
             return 'belum diaktifkan di Sistem › Autonomus';
         }
@@ -52,10 +61,23 @@ class PengaturanAi
         return $this->aktif() === null ? 'kunci tidak bisa dibuka (POLISI_AI_ENCRYPTION_KEY belum diisi atau berbeda)' : null;
     }
 
+    /** Sumber konfigurasi aktif saat ini tanpa membuka kunci: ui, env, atau null. */
+    public function sumberAktif(): ?string
+    {
+        $nilai = Pengaturan::find(self::KUNCI)?->nilai;
+        if (! $this->pengaturanUiTersimpan($nilai)) {
+            return $this->cadanganGroqEnv() !== null ? 'env' : null;
+        }
+
+        return $this->aktif() !== null ? 'ui' : null;
+    }
+
     public function untukForm(): array
     {
         $nilai = Pengaturan::find(self::KUNCI)?->nilai ?? [];
-        $dipilih = $nilai['provider'] ?? 'openai';
+        $uiTersimpan = $this->pengaturanUiTersimpan($nilai);
+        $groqEnv = $this->cadanganGroqEnv();
+        $dipilih = $uiTersimpan ? ($nilai['provider'] ?? 'openai') : ($groqEnv !== null ? 'groq' : 'openai');
         $providers = self::PRESET;
         foreach ($nilai['providers'] ?? [] as $kode => $provider) {
             $providers[$kode] = $provider['name'];
@@ -69,17 +91,44 @@ class PengaturanAi
                 $keyProviders[] = $kode;
             }
         }
+        if (! isset($models['groq']) && $groqEnv !== null) {
+            $models['groq'] = $groqEnv['model'];
+        }
+
+        $aktif = $this->aktif();
 
         return [
-            'enabled' => (bool) ($nilai['enabled'] ?? false),
+            'enabled' => $uiTersimpan ? (bool) ($nilai['enabled'] ?? false) : ($groqEnv !== null),
             'provider' => $dipilih,
             'model' => $models[$dipilih] ?? '',
             'endpoint' => $nilai['providers'][$dipilih]['endpoint'] ?? null,
             'has_api_key' => in_array($dipilih, $keyProviders, true),
+            'has_groq_env' => $groqEnv !== null,
+            'ui_saved' => $uiTersimpan,
+            'aktif_provider' => $aktif['provider'] ?? null,
+            'aktif_model' => $aktif['model'] ?? null,
+            'aktif_sumber' => $this->sumberAktif(),
+            'alasan_nonaktif' => $this->alasanNonaktif(),
             'providers' => $providers,
             'models' => $models,
             'key_providers' => $keyProviders,
         ];
+    }
+
+    private function pengaturanUiTersimpan(mixed $nilai): bool
+    {
+        return is_array($nilai) && array_key_exists('enabled', $nilai);
+    }
+
+    /** @return array{provider: string, model: string, api_key: string}|null */
+    private function cadanganGroqEnv(): ?array
+    {
+        $key = config('services.ai.groq_key');
+        if (! is_string($key) || trim($key) === '') {
+            return null;
+        }
+
+        return ['provider' => 'groq', 'model' => self::GROQ_DEFAULT_MODEL, 'api_key' => trim($key)];
     }
 
     public function simpan(array $input, ?int $diubahOleh = null): array

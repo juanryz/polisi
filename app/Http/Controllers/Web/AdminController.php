@@ -886,8 +886,23 @@ class AdminController extends Controller
         }
         uasort($perModel, fn (array $a, array $b) => $b['total'] <=> $a['total']);
 
+        $kuotaAi = app(\App\Services\Ingesti\KuotaAi::class);
+        $pemakaianHariIni = $kuotaAi->pemakaianHariIni();
+        $batasPanggilan = $kuotaAi->kuota();
+        $biayaHariIniUsd = $kuotaAi->biayaHariIniUsd();
+        $batasBiayaUsd = $kuotaAi->batasBiayaUsd();
+
         return view('admin.konfigurasi-ai', [
             'ai' => $ai->untukForm(),
+            'statusKuota' => [
+                'terpakai' => $pemakaianHariIni,
+                'kuota' => $batasPanggilan,
+                'panggilan_habis' => $batasPanggilan > 0 && $pemakaianHariIni >= $batasPanggilan,
+                'biaya_kredit' => \App\Support\Token::dariUsd($biayaHariIniUsd),
+                'batas_biaya_kredit' => \App\Support\Token::dariUsd($batasBiayaUsd),
+                'biaya_habis' => $batasBiayaUsd > 0 && $biayaHariIniUsd >= $batasBiayaUsd,
+            ],
+            'gangguanAi' => \App\Services\Ingesti\KlasifikasiAi::gangguanTerakhir(),
             'cekUlang' => $cekUlang,
             'koreksi' => \App\Models\KoreksiSentimen::ringkasan(),
             'tokenAi' => [

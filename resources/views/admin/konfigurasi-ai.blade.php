@@ -16,6 +16,225 @@
   @endif
 
   @php
+    $namaProviderAktif = $ai['aktif_provider'] ? ($ai['providers'][$ai['aktif_provider']] ?? $ai['aktif_provider']) : null;
+    $waktuGangguan = is_string($gangguanAi['waktu'] ?? null) ? \App\Support\Zona::waktu(\Illuminate\Support\Carbon::parse($gangguanAi['waktu'])) : null;
+    $sumberLabel = match ($ai['aktif_sumber'] ?? null) {
+        'ui' => 'Pengaturan UI',
+        'env' => 'Cadangan env (GROQ_API_KEY)',
+        default => 'Nonaktif',
+    };
+    $persenKuota = $statusKuota['kuota'] > 0 ? min(100, (int) round($statusKuota['terpakai'] / $statusKuota['kuota'] * 100)) : null;
+    $hasilTes = session('hasil_tes');
+  @endphp
+
+  @if ($gangguanAi)
+    <div class="callout bad ai-peringatan" id="peringatan-kuota-ai" role="alert">
+      <strong>
+        @if (($gangguanAi['jenis'] ?? null) === 'rate_limit')
+          Penyedia AI menolak karena kuota / batas laju (HTTP {{ $gangguanAi['status_http'] ?? 429 }}).
+        @else
+          Kuota harian lokal Autonomus telah habis.
+        @endif
+      </strong>
+      <span>
+        Provider: {{ $ai['providers'][$gangguanAi['provider'] ?? ''] ?? ($gangguanAi['provider'] ?? '—') }}
+        ({{ $gangguanAi['model'] ?? '—' }})@if ($waktuGangguan) · Kejadian terakhir: {{ $waktuGangguan }}@endif.
+        Peringatan ini otomatis hilang setelah panggilan berikutnya berhasil.
+      </span>
+    </div>
+  @elseif ($statusKuota['panggilan_habis'] || $statusKuota['biaya_habis'])
+    <div class="callout bad ai-peringatan" id="peringatan-kuota-ai" role="alert">
+      <strong>Kuota harian Autonomus sudah mencapai batas hari ini.</strong>
+      <span>Penilaian sementara memakai kamus kata sampai batas harian dibuka kembali besok (WIB).</span>
+    </div>
+  @endif
+
+  <section class="card panel" id="status-ai" aria-labelledby="judul-status-ai">
+    <div class="panel-head">
+      <div>
+        <h3 id="judul-status-ai">Status layanan &amp; kuota hari ini</h3>
+        <p class="sub">Ringkasan provider aktif dan pemakaian kuota harian (WIB). Selama gangguan atau kuota habis, sistem memakai kamus kata.</p>
+      </div>
+      <span class="pg-status {{ $ai['aktif_provider'] && ! $statusKuota['panggilan_habis'] && ! $statusKuota['biaya_habis'] && ! $gangguanAi ? 'ok' : 'warn' }}">
+        <span class="pg-dot" aria-hidden="true"></span>
+        {{ $ai['aktif_provider'] ? ($gangguanAi ? 'Terkendala kuota' : 'Aktif') : 'Nonaktif' }}
+      </span>
+    </div>
+    <dl class="ai-ringkas">
+      <div>
+        <dt>Provider &amp; model aktif</dt>
+        <dd>
+          @if ($ai['aktif_provider'])
+            {{ $namaProviderAktif }} · <code>{{ $ai['aktif_model'] }}</code>
+          @else
+            Tidak aktif @if ($ai['alasan_nonaktif'])<small class="ai-muted">({{ $ai['alasan_nonaktif'] }})</small>@endif
+          @endif
+        </dd>
+      </div>
+      <div>
+        <dt>Sumber konfigurasi</dt>
+        <dd>{{ $sumberLabel }}</dd>
+      </div>
+      <div>
+        <dt>Panggilan hari ini (WIB)</dt>
+        <dd>
+          {{ number_format($statusKuota['terpakai'], 0, ',', '.') }}
+          @if ($statusKuota['kuota'] > 0)
+            / {{ number_format($statusKuota['kuota'], 0, ',', '.') }} ({{ $persenKuota }}%)
+          @else
+            <small class="ai-muted">(tanpa batas panggilan)</small>
+          @endif
+        </dd>
+      </div>
+      <div>
+        <dt>Kredit biaya terjadwal hari ini</dt>
+        <dd>
+          @if ($statusKuota['batas_biaya_kredit'] > 0)
+            {{ \App\Support\Token::format($statusKuota['biaya_kredit']) }} / {{ \App\Support\Token::format($statusKuota['batas_biaya_kredit']) }}
+          @else
+            <small class="ai-muted">(tidak dibatasi biaya)</small>
+          @endif
+        </dd>
+      </div>
+    </dl>
+  </section>
+
+  <section class="card panel" id="pengaturan-ai" aria-labelledby="judul-pengaturan-ai">
+    <div class="panel-head">
+      <div>
+        <h3 id="judul-pengaturan-ai">Pengaturan provider &amp; model</h3>
+        <p class="sub">Pengaturan yang disimpan di sini selalu diprioritaskan di atas cadangan env (<code>GROQ_API_KEY</code>). API key disimpan terenkripsi dan tidak pernah ditampilkan kembali.</p>
+      </div>
+    </div>
+    <form method="post" action="/admin/konfigurasi/ai" class="adc-form is-dua ai-config-form" autocomplete="off">
+      @csrf
+      <label class="is-penuh ai-toggle-label">
+        <input type="checkbox" name="enabled" value="1" @checked(old('enabled', $ai['enabled']))>
+        <span>Aktifkan penilaian Autonomus</span>
+      </label>
+
+      <div class="ai-field">
+        <label for="ai-provider">Provider</label>
+        <select id="ai-provider" name="provider" required>
+          @foreach ($ai['providers'] as $kode => $label)
+            <option value="{{ $kode }}" @selected(old('provider', $ai['provider']) === $kode)>{{ $label }}</option>
+          @endforeach
+        </select>
+      </div>
+
+      <div class="ai-field">
+        <label for="ai-model">ID Model</label>
+        <input id="ai-model" type="text" name="model" value="{{ old('model', $ai['model']) }}" maxlength="120" placeholder="mis. gemini-2.5-flash atau openai/gpt-oss-20b" pattern="[A-Za-z0-9][A-Za-z0-9._:/-]*" autocomplete="off">
+        <span class="adc-bantu">Gunakan ID model API tanpa spasi, misalnya <code>gemini-2.5-flash</code>, <code>openai/gpt-oss-20b</code>, <code>gpt-4.1-mini</code>, atau <code>deepseek-chat</code>.</span>
+      </div>
+
+      <div class="ai-field is-penuh">
+        <label for="ai-api-key">API Key</label>
+        <input id="ai-api-key" type="password" name="api_key" value="" maxlength="500" placeholder="Kosongkan untuk mempertahankan kunci lama" autocomplete="new-password" spellcheck="false">
+        <span class="adc-bantu" id="ai-key-status">
+          @if ($ai['has_api_key'])
+            Kunci tersimpan untuk provider ini. Kosongkan kolom bila tidak ingin menggantinya.
+          @elseif ($ai['provider'] === 'groq' && $ai['has_groq_env'] && ! $ai['ui_saved'])
+            Saat ini memakai cadangan env <code>GROQ_API_KEY</code>. Isi kolom ini untuk beralih ke kunci tersimpan di UI.
+          @else
+            Belum ada kunci tersimpan untuk provider ini.
+          @endif
+        </span>
+      </div>
+
+      @if ($ai['has_api_key'])
+        <label class="is-penuh ai-toggle-label">
+          <input type="checkbox" name="hapus_kunci" value="1">
+          <span>Hapus kunci tersimpan untuk provider terpilih</span>
+        </label>
+      @endif
+
+      <div class="is-penuh ai-form-actions">
+        <button class="fd-btn fd-btn-primary" type="submit">Simpan pengaturan</button>
+      </div>
+    </form>
+  </section>
+
+  <section class="card panel" id="tes-ai" aria-labelledby="judul-tes-ai">
+    <div class="panel-head">
+      <div>
+        <h3 id="judul-tes-ai">Tes penilaian teks</h3>
+        <p class="sub">Uji satu teks menggunakan konfigurasi aktif saat ini dan bandingkan dengan kamus kata. Tidak menyimpan postingan apa pun.</p>
+      </div>
+    </div>
+    <form method="post" action="/admin/konfigurasi/ai/tes" class="adc-form">
+      @csrf
+      <div class="ai-field">
+        <label for="ai-tes-teks">Teks contoh</label>
+        <textarea id="ai-tes-teks" name="teks" rows="3" maxlength="2500" required placeholder="Tulis contoh judul atau isi postingan…">{{ old('teks') }}</textarea>
+      </div>
+      <div class="ai-form-actions">
+        <button class="fd-btn" type="submit">Tes Autonomus</button>
+      </div>
+    </form>
+    @if (is_array($hasilTes))
+      <div class="ai-tes-hasil">
+        <p class="callout {{ ($hasilTes['status'] ?? '') === 'ai' ? 'info' : 'warn' }}">
+          @if (($hasilTes['status'] ?? '') === 'ai')
+            Hasil dari Autonomus berhasil diterima.
+          @elseif (($hasilTes['status'] ?? '') === 'nonaktif')
+            Autonomus sedang nonaktif; hasil memakai kamus kata.
+          @else
+            Panggilan ke penyedia AI gagal atau ditolak; hasil memakai kamus kata.
+          @endif
+        </p>
+        <div class="table-wrap">
+          <table class="tix pg-tbl">
+            <thead>
+              <tr>
+                <th scope="col">Aspek</th>
+                <th scope="col">Autonomus</th>
+                <th scope="col">Kamus</th>
+                <th scope="col">Dipakai</th>
+              </tr>
+            </thead>
+            <tbody>
+              @foreach ($hasilTes['baris'] ?? [] as $baris)
+                <tr>
+                  <td>{{ $baris['nama'] }}</td>
+                  <td>{{ $baris['ai'] ?? '—' }}</td>
+                  <td>{{ $baris['kamus'] ?? '—' }}</td>
+                  <td><strong>{{ $baris['dipakai'] ?? '—' }}</strong></td>
+                </tr>
+              @endforeach
+            </tbody>
+          </table>
+        </div>
+      </div>
+    @endif
+  </section>
+
+  <script>
+  (() => {
+    const providerEl = document.getElementById('ai-provider');
+    const modelEl = document.getElementById('ai-model');
+    const statusEl = document.getElementById('ai-key-status');
+    if (!providerEl || !modelEl || !statusEl) return;
+    // Hanya memuat nama model dan daftar kode provider (tanpa API key).
+    const models = @json($ai['models']);
+    const keyProviders = new Set(@json($ai['key_providers']));
+    const hasGroqEnv = @json((bool) $ai['has_groq_env']);
+    const uiSaved = @json((bool) $ai['ui_saved']);
+    providerEl.addEventListener('change', () => {
+      const p = providerEl.value;
+      modelEl.value = models[p] || '';
+      if (keyProviders.has(p)) {
+        statusEl.textContent = 'Kunci tersimpan untuk provider ini. Kosongkan kolom bila tidak ingin menggantinya.';
+      } else if (p === 'groq' && hasGroqEnv && !uiSaved) {
+        statusEl.textContent = 'Saat ini memakai cadangan env GROQ_API_KEY. Isi kolom ini untuk beralih ke kunci tersimpan di UI.';
+      } else {
+        statusEl.textContent = 'Belum ada kunci tersimpan untuk provider ini.';
+      }
+    });
+  })();
+  </script>
+
+  @php
     $totalCek = (int) $cekUlang->sum('jumlah');
     $totalUbah = (int) $cekUlang->sum('berubah');
     $namaPemicu = ['negatif_berat' => 'Negatif berat', 'ragu' => 'Ragu', 'sampel' => 'Sampel acak', 'berisiko' => 'Netral berisiko'];
