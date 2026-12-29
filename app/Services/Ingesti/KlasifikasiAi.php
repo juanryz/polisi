@@ -13,6 +13,8 @@ class KlasifikasiAi
 {
     public const KUNCI_GANGGUAN_TERAKHIR = 'ai.gangguan_terakhir';
 
+    public const KUNCI_CADANGAN_TERAKHIR = 'ai.cadangan_terakhir';
+
     /** Jeda minimum antar panggilan (ms) per provider untuk menghindari batas laju gratis. */
     private const JEDA_PROVIDER_MS = [
         'groq' => 7000,   // maks. 10 req/menit
@@ -496,6 +498,39 @@ class KlasifikasiAi
 
     private function kirim(array $konfigurasi, array $pesan, bool $json, int $maksToken, int $batasDetik): ?string
     {
+        $alasanGagal = null;
+        $hasil = $this->kirimSekali($konfigurasi, $pesan, $json, $maksToken, $batasDetik, false, $alasanGagal);
+        if ($alasanGagal !== 'rate_limit' && $alasanGagal !== 'kuota_lokal') {
+            return $hasil;
+        }
+
+        $cadangan = is_array($konfigurasi['fallback'] ?? null) ? $konfigurasi['fallback'] : null;
+        if ($cadangan === null) {
+            return null;
+        }
+
+        // Hanya satu percobaan cadangan (tidak berantai): memanggil kirimSekali, bukan kirim.
+        $alasanCadangan = null;
+        $statusSukses = false;
+        $hasilCadangan = $this->kirimSekali($cadangan, $pesan, $json, $maksToken, $batasDetik, true, $alasanCadangan, $statusSukses);
+        if ($statusSukses) {
+            $this->catatCadangan(
+                (string) ($cadangan['provider'] ?? ''),
+                (string) ($cadangan['model'] ?? ''),
+                (string) ($konfigurasi['provider'] ?? ''),
+                (string) ($konfigurasi['model'] ?? ''),
+                $alasanGagal,
+                $alasanGagal === 'rate_limit' ? 429 : null,
+            );
+        }
+
+        return $hasilCadangan;
+    }
+
+    private function kirimSekali(array $konfigurasi, array $pesan, bool $json, int $maksToken, int $batasDetik, bool $adalahCadangan, ?string &$alasanGagal = null, bool &$sukses = false): ?string
+    {
+        $alasanGagal = null;
+        $sukses = false;
         $provider = $konfigurasi['provider'] ?? null;
         $model = $konfigurasi['model'] ?? null;
         $apiKey = $konfigurasi['api_key'] ?? null;
@@ -550,6 +585,7 @@ class KlasifikasiAi
         // token keluar tidak lebih dari $maksToken. Bila permintaan putus tanpa jawaban, cadangannya tetap terhitung.
         $kuota = app(KuotaAi::class);
         if (! $kuota->ambil(strlen((string) json_encode($pesan)), $maksToken)) {
+            $alasanGagal = 'kuota_lokal';
             $this->catatGangguan('kuota_lokal', $provider, $model, null);
             \Illuminate\Support\Facades\Log::warning('Penilaian Autonomus dilewati: kuota harian habis.');
 
@@ -559,6 +595,7 @@ class KlasifikasiAi
         if (! $respons->successful()) {
             $kuota->catatBiaya(null);
             if ($respons->status() === 429) {
+                $alasanGagal = 'rate_limit';
                 $this->catatGangguan('rate_limit', $provider, $model, 429);
             }
             // Hanya status HTTP yang dicatat (mis. 401 kunci salah, 402 saldo habis, 429 terlalu sering); isi dan kunci tidak.
@@ -568,8 +605,12 @@ class KlasifikasiAi
 
             return null;
         }
+        $sukses = true;
         $kuota->catatBiaya($respons->json('usage'));
-        $this->hapusGangguan();
+        if (! $adalahCadangan) {
+            $this->hapusGangguan();
+            $this->hapusCadangan();
+        }
         try {
             app(CatatTokenAi::class)->catat($provider, $model, $respons->json('usage'));
         } catch (\Throwable $galat) {
@@ -578,6 +619,18 @@ class KlasifikasiAi
         $konten = $respons->json('choices.0.message.content');
 
         return is_string($konten) && trim($konten) !== '' ? trim($konten) : null;
+    }
+
+    /** Status pemakaian provider cadangan terakhir, hilang saat provider utama berhasil lagi. */
+    public static function cadanganTerakhir(): ?array
+    {
+        try {
+            $nilai = Cache::store('database')->get(self::KUNCI_CADANGAN_TERAKHIR);
+
+            return is_array($nilai) ? $nilai : null;
+        } catch (\Throwable) {
+            return null;
+        }
     }
 
     /** Status gangguan kuota/rate limit terakhir (HTTP 429 atau kuota lokal habis), hilang saat ada panggilan sukses. */
@@ -652,6 +705,32 @@ class KlasifikasiAi
     {
         try {
             Cache::store('database')->forget(self::KUNCI_GANGGUAN_TERAKHIR);
+        } catch (\Throwable) {
+            // Fail-open.
+        }
+    }
+
+    private function catatCadangan(string $provider, string $model, string $utamaProvider, string $utamaModel, string $penyebab, ?int $statusHttp): void
+    {
+        try {
+            Cache::store('database')->forever(self::KUNCI_CADANGAN_TERAKHIR, [
+                'provider' => substr($provider, 0, 50),
+                'model' => substr($model, 0, 120),
+                'utama_provider' => substr($utamaProvider, 0, 50),
+                'utama_model' => substr($utamaModel, 0, 120),
+                'penyebab' => $penyebab,
+                'status_http' => $statusHttp,
+                'waktu' => now()->toIso8601String(),
+            ]);
+        } catch (\Throwable) {
+            // Fail-open.
+        }
+    }
+
+    private function hapusCadangan(): void
+    {
+        try {
+            Cache::store('database')->forget(self::KUNCI_CADANGAN_TERAKHIR);
         } catch (\Throwable) {
             // Fail-open.
         }

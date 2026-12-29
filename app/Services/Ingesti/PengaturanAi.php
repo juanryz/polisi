@@ -35,6 +35,42 @@ class PengaturanAi
         }
 
         $konfigurasi = ['provider' => $provider, 'model' => $model, 'api_key' => $apiKey];
+        if (! isset(self::PRESET[$provider])) {
+            $endpoint = $nilai['providers'][$provider]['endpoint'] ?? null;
+            if (! is_string($endpoint)) {
+                return null;
+            }
+            $konfigurasi['endpoint'] = $endpoint;
+        }
+
+        $cadangan = $this->cadangan($nilai);
+        if ($cadangan !== null) {
+            $konfigurasi['fallback'] = $cadangan;
+        }
+
+        return $konfigurasi;
+    }
+
+    /** @return array{provider: string, model: string, api_key: string, endpoint?: string}|null */
+    private function cadangan(array $nilai): ?array
+    {
+        $fallback = $nilai['fallback'] ?? null;
+        if (! is_array($fallback)) {
+            return null;
+        }
+
+        $provider = $fallback['provider'] ?? null;
+        $model = $fallback['model'] ?? null;
+        if (! is_string($provider) || $provider === '' || ! is_string($model) || $model === '') {
+            return null;
+        }
+
+        $apiKey = $this->bukaKunci($fallback['api_key'] ?? null);
+        if ($apiKey === null) {
+            return null;
+        }
+
+        $konfigurasi = ['provider' => $provider, 'model' => $model, 'api_key' => $apiKey];
         if (isset(self::PRESET[$provider])) {
             return $konfigurasi;
         }
@@ -96,6 +132,8 @@ class PengaturanAi
         }
 
         $aktif = $this->aktif();
+        $fallback = is_array($nilai['fallback'] ?? null) ? $nilai['fallback'] : [];
+        $fallbackProvider = is_string($fallback['provider'] ?? null) ? $fallback['provider'] : '';
 
         return [
             'enabled' => $uiTersimpan ? (bool) ($nilai['enabled'] ?? false) : ($groqEnv !== null),
@@ -112,6 +150,9 @@ class PengaturanAi
             'providers' => $providers,
             'models' => $models,
             'key_providers' => $keyProviders,
+            'fallback_provider' => $fallbackProvider,
+            'fallback_model' => $fallbackProvider !== '' && is_string($fallback['model'] ?? null) ? $fallback['model'] : '',
+            'has_fallback_api_key' => $fallbackProvider !== '' && $this->bukaKunci($fallback['api_key'] ?? null) !== null,
         ];
     }
 
@@ -171,12 +212,56 @@ class PengaturanAi
             throw new DomainException('Isi API key dulu untuk mengaktifkan Autonomus.');
         }
 
+        $fallback = $this->perbaruiFallback($sebelum['fallback'] ?? null, $providers, $input);
+
         unset($profiles[$provider]);
         $ringkasan = ['enabled' => (bool) $input['enabled'], 'provider' => $provider, 'model' => trim($input['model'])];
-        $nilai = $ringkasan + ['api_key' => $encrypted, 'providers' => $providers, 'profiles' => $profiles];
+        $nilai = $ringkasan + ['api_key' => $encrypted, 'providers' => $providers, 'profiles' => $profiles, 'fallback' => $fallback];
         $pengaturan->update(['nilai' => $nilai, 'diubah_oleh' => $diubahOleh]);
 
-        return $ringkasan + ['has_api_key' => $encrypted !== null];
+        return $ringkasan + [
+            'has_api_key' => $encrypted !== null,
+            'fallback_provider' => $fallback['provider'] ?? null,
+            'fallback_model' => $fallback['model'] ?? null,
+            'has_fallback_api_key' => isset($fallback['api_key']),
+        ];
+    }
+
+    /** @return array{provider: string, model: string, api_key: string}|null */
+    private function perbaruiFallback(mixed $sebelum, array $providers, array $input): ?array
+    {
+        $fallbackProvider = trim((string) ($input['fallback_provider'] ?? ''));
+        if ($fallbackProvider === '') {
+            return null;
+        }
+        if (! isset(self::PRESET[$fallbackProvider]) && ! isset($providers[$fallbackProvider])) {
+            throw new DomainException('Penyedia cadangan tidak dikenal.');
+        }
+
+        $fallbackModel = trim((string) ($input['fallback_model'] ?? ''));
+        if ($fallbackModel === '') {
+            throw new DomainException('Isi ID model untuk provider cadangan.');
+        }
+
+        $hapusKunci = (bool) ($input['fallback_hapus_kunci'] ?? false);
+        $fallbackKey = trim((string) ($input['fallback_api_key'] ?? ''));
+        $storedSameProvider = is_array($sebelum) && ($sebelum['provider'] ?? null) === $fallbackProvider
+            ? ($sebelum['api_key'] ?? null)
+            : null;
+        $encrypted = match (true) {
+            $fallbackKey !== '' => $this->encrypter()->encryptString($fallbackKey),
+            $hapusKunci => null,
+            $this->bukaKunci($storedSameProvider) !== null => $storedSameProvider,
+            default => null,
+        };
+
+        if ($encrypted === null) {
+            throw new DomainException($hapusKunci
+                ? 'Kunci cadangan dihapus. Kosongkan pilihan provider cadangan atau isi API key baru.'
+                : 'Isi API key cadangan untuk mengaktifkan provider cadangan.');
+        }
+
+        return ['provider' => $fallbackProvider, 'model' => $fallbackModel, 'api_key' => $encrypted];
     }
 
     private function profil(array $nilai): array

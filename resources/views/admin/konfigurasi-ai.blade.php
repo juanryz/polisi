@@ -17,7 +17,9 @@
 
   @php
     $namaProviderAktif = $ai['aktif_provider'] ? ($ai['providers'][$ai['aktif_provider']] ?? $ai['aktif_provider']) : null;
+    $namaFallback = $ai['fallback_provider'] ? ($ai['providers'][$ai['fallback_provider']] ?? $ai['fallback_provider']) : null;
     $waktuGangguan = is_string($gangguanAi['waktu'] ?? null) ? \App\Support\Zona::waktu(\Illuminate\Support\Carbon::parse($gangguanAi['waktu'])) : null;
+    $waktuCadangan = is_string($cadanganAi['waktu'] ?? null) ? \App\Support\Zona::waktu(\Illuminate\Support\Carbon::parse($cadanganAi['waktu'])) : null;
     $sumberLabel = match ($ai['aktif_sumber'] ?? null) {
         'ui' => 'Pengaturan UI',
         'env' => 'Cadangan env (GROQ_API_KEY)',
@@ -26,6 +28,25 @@
     $persenKuota = $statusKuota['kuota'] > 0 ? min(100, (int) round($statusKuota['terpakai'] / $statusKuota['kuota'] * 100)) : null;
     $hasilTes = session('hasil_tes');
   @endphp
+
+  @if ($cadanganAi)
+    <div class="callout warn ai-peringatan" id="info-cadangan-ai" role="status">
+      <strong>Panggilan terakhir dilayani provider cadangan.</strong>
+      <span>
+        Cadangan: {{ $ai['providers'][$cadanganAi['provider'] ?? ''] ?? ($cadanganAi['provider'] ?? '—') }}
+        (<code>{{ $cadanganAi['model'] ?? '—' }}</code>) menggantikan provider utama
+        {{ $ai['providers'][$cadanganAi['utama_provider'] ?? ''] ?? ($cadanganAi['utama_provider'] ?? '—') }}
+        (<code>{{ $cadanganAi['utama_model'] ?? '—' }}</code>) karena
+        @if (($cadanganAi['penyebab'] ?? null) === 'rate_limit')
+          kuota / batas laju (HTTP {{ $cadanganAi['status_http'] ?? 429 }})
+        @else
+          kuota harian lokal habis
+        @endif
+        @if ($waktuCadangan) · {{ $waktuCadangan }}@endif.
+        Penanda ini otomatis hilang setelah provider utama berhasil lagi.
+      </span>
+    </div>
+  @endif
 
   @if ($gangguanAi)
     <div class="callout bad ai-peringatan" id="peringatan-kuota-ai" role="alert">
@@ -74,6 +95,18 @@
       <div>
         <dt>Sumber konfigurasi</dt>
         <dd>{{ $sumberLabel }}</dd>
+      </div>
+      <div>
+        <dt>Provider cadangan</dt>
+        <dd>
+          @if ($ai['fallback_provider'] && $ai['has_fallback_api_key'])
+            {{ $namaFallback }} · <code>{{ $ai['fallback_model'] }}</code>
+          @elseif ($ai['fallback_provider'])
+            {{ $namaFallback }} <small class="ai-muted">(kunci belum tersedia)</small>
+          @else
+            <small class="ai-muted">Tidak dipasang</small>
+          @endif
+        </dd>
       </div>
       <div>
         <dt>Panggilan hari ini (WIB)</dt>
@@ -149,6 +182,45 @@
         </label>
       @endif
 
+      <div class="is-penuh ai-subbagian">
+        <h4>Provider cadangan otomatis (opsional)</h4>
+        <p class="adc-bantu">Dipakai satu kali bila provider utama gagal karena HTTP 429 atau kuota lokal habis. Kegagalan lain (400, 5xx, timeout) tidak memicu cadangan. Kosongkan untuk mematikan.</p>
+      </div>
+
+      <div class="ai-field">
+        <label for="ai-fallback-provider">Provider cadangan</label>
+        <select id="ai-fallback-provider" name="fallback_provider">
+          <option value="" @selected(old('fallback_provider', $ai['fallback_provider']) === '')>— Tidak ada (cadangan nonaktif) —</option>
+          @foreach ($ai['providers'] as $kode => $label)
+            <option value="{{ $kode }}" @selected(old('fallback_provider', $ai['fallback_provider']) === $kode)>{{ $label }}</option>
+          @endforeach
+        </select>
+      </div>
+
+      <div class="ai-field">
+        <label for="ai-fallback-model">ID Model cadangan</label>
+        <input id="ai-fallback-model" type="text" name="fallback_model" value="{{ old('fallback_model', $ai['fallback_model']) }}" maxlength="120" placeholder="mis. gemini-2.5-flash" pattern="[A-Za-z0-9][A-Za-z0-9._:/-]*" autocomplete="off">
+      </div>
+
+      <div class="ai-field is-penuh">
+        <label for="ai-fallback-api-key">API Key cadangan</label>
+        <input id="ai-fallback-api-key" type="password" name="fallback_api_key" value="" maxlength="500" placeholder="Kosongkan untuk mempertahankan kunci cadangan lama" autocomplete="new-password" spellcheck="false">
+        <span class="adc-bantu" id="ai-fallback-key-status">
+          @if ($ai['has_fallback_api_key'])
+            Kunci cadangan tersimpan. Kosongkan kolom bila tidak ingin menggantinya.
+          @else
+            Belum ada kunci cadangan tersimpan.
+          @endif
+        </span>
+      </div>
+
+      @if ($ai['has_fallback_api_key'])
+        <label class="is-penuh ai-toggle-label">
+          <input type="checkbox" name="fallback_hapus_kunci" value="1">
+          <span>Hapus kunci tersimpan untuk provider cadangan</span>
+        </label>
+      @endif
+
       <div class="is-penuh ai-form-actions">
         <button class="fd-btn fd-btn-primary" type="submit">Simpan pengaturan</button>
       </div>
@@ -220,6 +292,10 @@
     const keyProviders = new Set(@json($ai['key_providers']));
     const hasGroqEnv = @json((bool) $ai['has_groq_env']);
     const uiSaved = @json((bool) $ai['ui_saved']);
+    const fbProviderEl = document.getElementById('ai-fallback-provider');
+    const fbStatusEl = document.getElementById('ai-fallback-key-status');
+    const savedFbProvider = @json($ai['fallback_provider']);
+    const hasFbKey = @json((bool) $ai['has_fallback_api_key']);
     providerEl.addEventListener('change', () => {
       const p = providerEl.value;
       modelEl.value = models[p] || '';
@@ -231,6 +307,17 @@
         statusEl.textContent = 'Belum ada kunci tersimpan untuk provider ini.';
       }
     });
+    if (fbProviderEl && fbStatusEl) {
+      fbProviderEl.addEventListener('change', () => {
+        if (fbProviderEl.value && fbProviderEl.value === savedFbProvider && hasFbKey) {
+          fbStatusEl.textContent = 'Kunci cadangan tersimpan. Kosongkan kolom bila tidak ingin menggantinya.';
+        } else if (!fbProviderEl.value) {
+          fbStatusEl.textContent = 'Provider cadangan nonaktif.';
+        } else {
+          fbStatusEl.textContent = 'Isi API key cadangan untuk provider yang dipilih.';
+        }
+      });
+    }
   })();
   </script>
 

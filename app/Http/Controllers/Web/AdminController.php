@@ -903,6 +903,7 @@ class AdminController extends Controller
                 'biaya_habis' => $batasBiayaUsd > 0 && $biayaHariIniUsd >= $batasBiayaUsd,
             ],
             'gangguanAi' => \App\Services\Ingesti\KlasifikasiAi::gangguanTerakhir(),
+            'cadanganAi' => \App\Services\Ingesti\KlasifikasiAi::cadanganTerakhir(),
             'cekUlang' => $cekUlang,
             'koreksi' => \App\Models\KoreksiSentimen::ringkasan(),
             'tokenAi' => [
@@ -922,7 +923,8 @@ class AdminController extends Controller
     {
         $this->pastikanHak($request, Hak::AdminKonfigurasi);
         $apiKey = $request->input('api_key');
-        $request->merge(['api_key' => null]);
+        $fallbackApiKey = $request->input('fallback_api_key');
+        $request->merge(['api_key' => null, 'fallback_api_key' => null]);
         $data = $request->validate([
             'enabled' => ['nullable', 'boolean'],
             'provider' => ['required', 'string', 'max:50'],
@@ -931,15 +933,32 @@ class AdminController extends Controller
             'provider_name' => ['required_if:provider,custom', 'nullable', 'string', 'max:80'],
             'endpoint' => ['required_if:provider,custom', 'nullable', 'string', 'max:2048'],
             'hapus_kunci' => ['nullable', 'boolean'],
+            'fallback_provider' => ['nullable', 'string', 'max:50'],
+            'fallback_model' => ['nullable', 'required_with:fallback_provider', 'string', 'max:120', 'regex:/^[A-Za-z0-9][A-Za-z0-9._:\/-]*$/'],
+            'fallback_hapus_kunci' => ['nullable', 'boolean'],
         ], [
             'model.regex' => 'Isi ID model dari penyedia, bukan nama tampilannya: tanpa spasi, misalnya gpt-4.1-mini.',
+            'fallback_model.regex' => 'Isi ID model cadangan dari penyedia, bukan nama tampilannya: tanpa spasi, misalnya gemini-2.5-flash.',
         ]);
-        validator(['api_key' => $apiKey], ['api_key' => ['nullable', 'string', 'max:500']])->validate();
+        validator([
+            'api_key' => $apiKey,
+            'fallback_api_key' => $fallbackApiKey,
+        ], [
+            'api_key' => ['nullable', 'string', 'max:500'],
+            'fallback_api_key' => ['nullable', 'string', 'max:500'],
+        ])->validate();
         $data['api_key'] = $apiKey;
         $data['model'] ??= '';
+        $data['fallback_api_key'] = $fallbackApiKey;
+        $data['fallback_provider'] ??= '';
+        $data['fallback_model'] ??= '';
 
         try {
-            $hasil = $ai->simpan($data + ['enabled' => $request->boolean('enabled'), 'hapus_kunci' => $request->boolean('hapus_kunci')], $request->user()->id);
+            $hasil = $ai->simpan($data + [
+                'enabled' => $request->boolean('enabled'),
+                'hapus_kunci' => $request->boolean('hapus_kunci'),
+                'fallback_hapus_kunci' => $request->boolean('fallback_hapus_kunci'),
+            ], $request->user()->id);
         } catch (DomainException $e) {
             throw ValidationException::withMessages(['ai' => $e->getMessage()]);
         }
