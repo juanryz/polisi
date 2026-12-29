@@ -13,11 +13,11 @@ class KlasifikasiAi
 {
     public const KUNCI_GANGGUAN_TERAKHIR = 'ai.gangguan_terakhir';
 
-    private const KUNCI_GROQ_TERAKHIR = 'ai.groq.terakhir_ms';
-
-    private const KUNCI_GROQ_LOCK = 'ai.groq.jeda';
-
-    private const GROQ_JEDA_MS = 7000;
+    /** Jeda minimum antar panggilan (ms) per provider untuk menghindari batas laju gratis. */
+    private const JEDA_PROVIDER_MS = [
+        'groq' => 7000,   // maks. 10 req/menit
+        'gemini' => 5000, // maks. 15 req/menit (4 detik minimum + margin)
+    ];
 
     private const ENDPOINT = [
         'openai' => 'https://api.openai.com/v1/chat/completions',
@@ -541,9 +541,9 @@ class KlasifikasiAi
         } else {
             $payload['max_tokens'] = $maksToken;
         }
-        // Jeda antar panggilan Groq (maks. 10 req/menit) hanya menunggu sisa waktu sejak panggilan terakhir,
+        // Jeda antar panggilan per provider (Groq 7 dtk, Gemini 5 dtk) hanya menunggu sisa waktu sejak panggilan terakhir,
         // sebelum cadangan kuota diambil, sehingga panggilan pertama atau yang sudah berjarak tidak ikut terblokir.
-        if ($provider === 'groq' && ! $this->tungguJedaGroq($batasDetik)) {
+        if (! $this->tungguJedaProvider($provider, $batasDetik)) {
             return null;
         }
         // Batas atas biaya panggilan ini dicadangkan sebelum dikirim: token masuk tidak lebih banyak dari byte pesannya,
@@ -592,15 +592,22 @@ class KlasifikasiAi
         }
     }
 
-    private function tungguJedaGroq(int $batasDetik): bool
+    private function tungguJedaProvider(string $provider, int $batasDetik): bool
     {
+        $jedaMs = self::JEDA_PROVIDER_MS[$provider] ?? 0;
+        if ($jedaMs <= 0) {
+            return true;
+        }
+
+        $kunciTerakhir = "ai.{$provider}.terakhir_ms";
+        $kunciLock = "ai.{$provider}.jeda";
         $tungguMs = 0;
         $bisaKirim = true;
         try {
-            Cache::store('database')->lock(self::KUNCI_GROQ_LOCK, 5)->block(3, function () use ($batasDetik, &$tungguMs, &$bisaKirim): void {
+            Cache::store('database')->lock($kunciLock, 5)->block(3, function () use ($jedaMs, $kunciTerakhir, $batasDetik, &$tungguMs, &$bisaKirim): void {
                 $sekarangMs = (int) round(microtime(true) * 1000);
-                $terakhirMs = (int) Cache::store('database')->get(self::KUNCI_GROQ_TERAKHIR, 0);
-                $jadwalMs = max($sekarangMs, $terakhirMs + self::GROQ_JEDA_MS);
+                $terakhirMs = (int) Cache::store('database')->get($kunciTerakhir, 0);
+                $jadwalMs = max($sekarangMs, $terakhirMs + $jedaMs);
                 $selisih = $jadwalMs - $sekarangMs;
                 if ($selisih > $batasDetik * 1000) {
                     $bisaKirim = false;
@@ -608,14 +615,14 @@ class KlasifikasiAi
                     return;
                 }
                 $tungguMs = $selisih;
-                Cache::store('database')->put(self::KUNCI_GROQ_TERAKHIR, $jadwalMs, 60);
+                Cache::store('database')->put($kunciTerakhir, $jadwalMs, 60);
             });
         } catch (\Throwable) {
             return true;
         }
 
         if (! $bisaKirim) {
-            \Illuminate\Support\Facades\Log::warning('Panggilan Groq dilewati: antrean jeda melebihi batas waktu.');
+            \Illuminate\Support\Facades\Log::warning('Panggilan '.$provider.' dilewati: antrean jeda melebihi batas waktu.');
 
             return false;
         }
