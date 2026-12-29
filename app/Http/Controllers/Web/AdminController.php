@@ -840,15 +840,91 @@ class AdminController extends Controller
             ->selectRaw('cek_ulang, count(*) as jumlah, sum(case when cek_ulang_berubah then 1 else 0 end) as berubah')
             ->groupBy('cek_ulang')->get()->keyBy('cek_ulang');
 
-        return view('admin.konfigurasi-ai', ['ai' => $ai->untukForm(), 'cekUlang' => $cekUlang, 'koreksi' => \App\Models\KoreksiSentimen::ringkasan(),
-            'parameter' => $request->user()->punyaHak(Hak::AdminParameter) ? app(ParameterService::class)->daftar() : []]);
+        $hariIni = now('Asia/Jakarta')->startOfDay();
+        $barisToken = DB::table('ai_token_harian')
+            ->where('tanggal', '>=', $hariIni->copy()->subDays(13)->toDateString())
+            ->orderBy('tanggal')->orderBy('provider')->orderBy('model')
+            ->get();
+
+        $trenToken = [];
+        for ($i = 13; $i >= 0; $i--) {
+            $trenToken[$hariIni->copy()->subDays($i)->toDateString()] = ['masuk' => 0, 'keluar' => 0, 'total' => 0, 'panggilan' => 0, 'rincian' => []];
+        }
+        $perModel = [];
+        $totalMasuk = 0;
+        $totalKeluar = 0;
+        $totalPanggilan = 0;
+        foreach ($barisToken as $baris) {
+            $tgl = substr((string) $baris->tanggal, 0, 10);
+            $masuk = (int) $baris->token_masuk;
+            $keluar = (int) $baris->token_keluar;
+            $panggilan = (int) $baris->panggilan;
+            $total = $masuk + $keluar;
+            if (isset($trenToken[$tgl])) {
+                $trenToken[$tgl]['masuk'] += $masuk;
+                $trenToken[$tgl]['keluar'] += $keluar;
+                $trenToken[$tgl]['total'] += $total;
+                $trenToken[$tgl]['panggilan'] += $panggilan;
+                $trenToken[$tgl]['rincian'][] = [
+                    'provider' => $baris->provider,
+                    'model' => $baris->model,
+                    'masuk' => $masuk,
+                    'keluar' => $keluar,
+                    'total' => $total,
+                    'panggilan' => $panggilan,
+                ];
+            }
+            $kunciModel = $baris->provider.'|'.$baris->model;
+            $perModel[$kunciModel] ??= ['provider' => $baris->provider, 'model' => $baris->model, 'masuk' => 0, 'keluar' => 0, 'total' => 0, 'panggilan' => 0];
+            $perModel[$kunciModel]['masuk'] += $masuk;
+            $perModel[$kunciModel]['keluar'] += $keluar;
+            $perModel[$kunciModel]['total'] += $total;
+            $perModel[$kunciModel]['panggilan'] += $panggilan;
+            $totalMasuk += $masuk;
+            $totalKeluar += $keluar;
+            $totalPanggilan += $panggilan;
+        }
+        uasort($perModel, fn (array $a, array $b) => $b['total'] <=> $a['total']);
+
+        $kuotaAi = app(\App\Services\Ingesti\KuotaAi::class);
+        $pemakaianHariIni = $kuotaAi->pemakaianHariIni();
+        $batasPanggilan = $kuotaAi->kuota();
+        $biayaHariIniUsd = $kuotaAi->biayaHariIniUsd();
+        $batasBiayaUsd = $kuotaAi->batasBiayaUsd();
+
+        return view('admin.konfigurasi-ai', [
+            'ai' => $ai->untukForm(),
+            'statusKuota' => [
+                'terpakai' => $pemakaianHariIni,
+                'kuota' => $batasPanggilan,
+                'panggilan_habis' => $batasPanggilan > 0 && $pemakaianHariIni >= $batasPanggilan,
+                'biaya_kredit' => \App\Support\Token::dariUsd($biayaHariIniUsd),
+                'batas_biaya_kredit' => \App\Support\Token::dariUsd($batasBiayaUsd),
+                'biaya_habis' => $batasBiayaUsd > 0 && $biayaHariIniUsd >= $batasBiayaUsd,
+            ],
+            'gangguanAi' => \App\Services\Ingesti\KlasifikasiAi::gangguanTerakhir(),
+            'cadanganAi' => \App\Services\Ingesti\KlasifikasiAi::cadanganTerakhir(),
+            'cekUlang' => $cekUlang,
+            'koreksi' => \App\Models\KoreksiSentimen::ringkasan(),
+            'tokenAi' => [
+                'tren' => $trenToken,
+                'maks' => max(1, max(array_column($trenToken, 'total'))),
+                'masuk' => $totalMasuk,
+                'keluar' => $totalKeluar,
+                'total' => $totalMasuk + $totalKeluar,
+                'panggilan' => $totalPanggilan,
+                'per_model' => array_values($perModel),
+            ],
+            'parameter' => $request->user()->punyaHak(Hak::AdminParameter) ? app(ParameterService::class)->daftar() : [],
+        ]);
     }
 
     public function simpanKonfigurasiAi(Request $request, \App\Services\Ingesti\PengaturanAi $ai): RedirectResponse
     {
         $this->pastikanHak($request, Hak::AdminKonfigurasi);
         $apiKey = $request->input('api_key');
-        $request->merge(['api_key' => null]);
+        $fallbackApiKey = $request->input('fallback_api_key');
+        $request->merge(['api_key' => null, 'fallback_api_key' => null]);
         $data = $request->validate([
             'enabled' => ['nullable', 'boolean'],
             'provider' => ['required', 'string', 'max:50'],
@@ -857,15 +933,32 @@ class AdminController extends Controller
             'provider_name' => ['required_if:provider,custom', 'nullable', 'string', 'max:80'],
             'endpoint' => ['required_if:provider,custom', 'nullable', 'string', 'max:2048'],
             'hapus_kunci' => ['nullable', 'boolean'],
+            'fallback_provider' => ['nullable', 'string', 'max:50'],
+            'fallback_model' => ['nullable', 'required_with:fallback_provider', 'string', 'max:120', 'regex:/^[A-Za-z0-9][A-Za-z0-9._:\/-]*$/'],
+            'fallback_hapus_kunci' => ['nullable', 'boolean'],
         ], [
             'model.regex' => 'Isi ID model dari penyedia, bukan nama tampilannya: tanpa spasi, misalnya gpt-4.1-mini.',
+            'fallback_model.regex' => 'Isi ID model cadangan dari penyedia, bukan nama tampilannya: tanpa spasi, misalnya gemini-2.5-flash.',
         ]);
-        validator(['api_key' => $apiKey], ['api_key' => ['nullable', 'string', 'max:500']])->validate();
+        validator([
+            'api_key' => $apiKey,
+            'fallback_api_key' => $fallbackApiKey,
+        ], [
+            'api_key' => ['nullable', 'string', 'max:500'],
+            'fallback_api_key' => ['nullable', 'string', 'max:500'],
+        ])->validate();
         $data['api_key'] = $apiKey;
         $data['model'] ??= '';
+        $data['fallback_api_key'] = $fallbackApiKey;
+        $data['fallback_provider'] ??= '';
+        $data['fallback_model'] ??= '';
 
         try {
-            $hasil = $ai->simpan($data + ['enabled' => $request->boolean('enabled'), 'hapus_kunci' => $request->boolean('hapus_kunci')], $request->user()->id);
+            $hasil = $ai->simpan($data + [
+                'enabled' => $request->boolean('enabled'),
+                'hapus_kunci' => $request->boolean('hapus_kunci'),
+                'fallback_hapus_kunci' => $request->boolean('fallback_hapus_kunci'),
+            ], $request->user()->id);
         } catch (DomainException $e) {
             throw ValidationException::withMessages(['ai' => $e->getMessage()]);
         }

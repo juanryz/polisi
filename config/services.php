@@ -2,7 +2,10 @@
 
 return [
 
-    'ai' => ['encryption_key' => env('POLISI_AI_ENCRYPTION_KEY')],
+    'ai' => [
+        'encryption_key' => env('POLISI_AI_ENCRYPTION_KEY'),
+        'groq_key' => env('GROQ_API_KEY'),
+    ],
 
     /*
     |--------------------------------------------------------------------------

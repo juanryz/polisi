@@ -59,6 +59,7 @@ class SnapshotPemakaianApifyCommand extends Command
             // Batas kredit hanya membaca hari ini; seminggu disimpan untuk penelusuran.
             DB::table('bacaan_akun')->where('dibaca_pada', '<', now()->subDays(7))->delete();
             DB::table('buku_kredit')->where('dibuat_pada', '<', now()->subDays(7))->delete();
+            DB::table('ai_token_harian')->where('tanggal', '<', now('Asia/Jakarta')->subDays(\App\Services\Ingesti\CatatTokenAi::RETENSI_HARI)->toDateString())->delete();
         } catch (\Throwable) {
             $this->error('Snapshot gagal diperbarui. Pemakaian sebelumnya tetap tersimpan; periksa koneksi akun dan coba lagi.');
 
