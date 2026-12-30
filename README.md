@@ -21,6 +21,16 @@ php artisan serve --host=127.0.0.1 --port=8000
 
 Perintah di atas hanya untuk pengembangan lokal. Pertahankan `APP_KEY` yang sama pada restart sebuah instalasi; kunci yang baru akan membuat data terenkripsi lama tidak terbaca. Untuk instalasi nyata, simpan variabel di pengelola rahasia server. Gunakan server, domain, basis data, penyimpanan, kunci aplikasi, dan pengirim OTP milik tim sendiri. Jangan gunakan seeder akun lokal di produksi.
 
+## Ukur ketepatan sentimen
+
+```sh
+php artisan ews:uji-sentimen
+```
+
+Perintah ini membandingkan penilaian kamus kata dengan contoh berlabel di `database/data/contoh_sentimen.php`, lalu menampilkan berapa yang benar dan mana yang salah. Autonomus tidak dipanggil, jadi tidak butuh kunci API dan tidak ada biaya. Tidak ada data yang disimpan. Contohnya karangan dan jumlahnya sedikit: pakai angkanya untuk membandingkan sebelum dan sesudah kamus diubah, bukan sebagai ketepatan pada postingan asli.
+
+Tes otomatisnya dijalankan dengan `vendor/bin/phpunit` dan memakai basis data sementara di memori.
+
 ## Aktifkan Apify dari akun tim sendiri
 
 Pengambilan Apify tidak aktif pada konfigurasi awal. Jika dibutuhkan:
